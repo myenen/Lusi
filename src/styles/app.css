@@ -770,6 +770,8 @@ label.attachment-link { cursor: pointer; }
 }
 .settings-accounts { display: grid; gap: 6px; }
 .settings-account-list { display: grid; gap: 6px; }
+.settings-account-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.settings-account-row > .icon-button { width: 36px; height: 36px; }
 .settings-account { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border: 1px solid var(--divider); border-radius: var(--radius-control); background: var(--control); cursor: pointer; }
 .settings-account:hover { background: var(--hover); }
 .settings-account[aria-pressed="true"] { border-color: var(--selected-edge); background: var(--selected); cursor: default; }
@@ -825,6 +827,11 @@ label.attachment-link { cursor: pointer; }
 .composer-fields-content { display: flex; height: 100%; flex-direction: column; gap: 8px; padding: 0 15px 10px; }
 .composer-fields-content > :not(.composer-editor) { flex: none; }
 .composer-error { color: var(--ink); font-size: .8125rem; margin-block: 4px; }
+.remove-account-dialog { width: 460px; }
+.remove-account-body { display: grid; gap: 12px; padding: 16px; font-size: .875rem; overflow-wrap: anywhere; }
+.remove-account-body > p { color: var(--muted); }
+.remove-account-body label { display: flex; align-items: center; gap: 9px; cursor: pointer; }
+.remove-account-dialog .composer-footer { justify-content: flex-end; }
 .attachment-preview { width: min(760px, calc(100% - 24px)); }
 .attachment-preview .composer-header h2 { min-width: 0; overflow-wrap: anywhere; }
 .attachment-preview-content { padding: 16px; }

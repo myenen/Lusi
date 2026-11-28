@@ -46,6 +46,7 @@ pub enum MailError {
     GoogleGrantExpired,
     AlreadyConnected,
     NoAccount,
+    AccountRemovalBusy,
     Storage,
     Credentials,
     LegacyCredentials,
@@ -372,6 +373,47 @@ pub async fn switch_connected_account(
     app.state::<ImapSessions>().clear();
     update_unread_badge(&app, None).await;
     app.state::<sync::InboxSync>().request_refresh();
+    Ok(inbox)
+}
+
+fn delete_credential(entry: keyring::Entry) -> keyring::Result<()> {
+    match entry.delete_credential() {
+        Err(keyring::Error::NoEntry) => Ok(()),
+        result => result,
+    }
+}
+
+#[tauri::command]
+pub async fn remove_connected_account(
+    app: AppHandle,
+    operations: State<'_, MailOperations>,
+    account_id: AccountId,
+) -> Result<Option<Inbox>, MailError> {
+    let _delivery = operations
+        .delivery
+        .try_lock()
+        .map_err(|_| MailError::AccountRemovalBusy)?;
+    let _mailbox = operations.mailbox.lock().await;
+    let inbox = app
+        .state::<GmailSession>()
+        .forget_account(database(&app, move |db, _| {
+            storage::remove_account(db, account_id, |account, legacy| {
+                if account.uses_gmail_oauth() {
+                    gmail::remove_refresh(&account.email)?;
+                } else if legacy {
+                    delete_credential(account.legacy_credential()?)
+                        .map_err(|_| MailError::LegacyCredentials)?;
+                }
+                Ok(())
+            })
+        }))
+        .await?;
+    app.state::<AttachmentPreviews>()
+        .cleanup_account(account_id);
+    app.state::<ImapSessions>().clear();
+    update_unread_badge(&app, None).await;
+    app.state::<sync::InboxSync>().request_refresh();
+    scheduled::notify_change(&app);
     Ok(inbox)
 }
 
@@ -723,15 +765,18 @@ pub async fn download_connected_attachment(
 #[tauri::command]
 pub async fn open_connected_attachment(
     app: AppHandle,
+    operations: State<'_, MailOperations>,
     account_id: AccountId,
     folder: String,
     key: MessageKey,
     part: Vec<u32>,
 ) -> Result<(), MailError> {
+    let _operation = operations.mailbox.lock().await;
     let (attachment, bytes) =
         get_connected_attachment(&app, account_id, &folder, key, part).await?;
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<AttachmentPreviews>().open(&attachment, &bytes)
+        app.state::<AttachmentPreviews>()
+            .open(account_id, &attachment, &bytes)
     })
     .await
     .map_err(|_| MailError::AttachmentOpen)?

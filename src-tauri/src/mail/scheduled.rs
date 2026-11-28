@@ -175,7 +175,7 @@ fn cancel(db: &Connection, id: i64) -> Result<(), MailError> {
     Ok(())
 }
 
-fn notify_change(app: &AppHandle) {
+pub(super) fn notify_change(app: &AppHandle) {
     app.state::<ScheduledMail>().changed.notify_one();
     let _ = app.emit_to("main", CHANGED, None::<AccountId>);
 }

@@ -39,7 +39,7 @@ pub fn open(path: &Path) -> Result<Connection, MailError> {
 fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     let read_version =
         |db: &Connection| db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0));
-    if read_version(db)? == 14 {
+    if read_version(db)? == 15 {
         return Ok(());
     }
     let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -55,7 +55,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             );
         ",
         )?,
-        1..=14 => {}
+        1..=15 => {}
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if version < 2 {
@@ -133,6 +133,13 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
         transaction.execute_batch(
             "ALTER TABLE account ADD COLUMN signature_is_html INTEGER NOT NULL DEFAULT 0 CHECK (signature_is_html IN (0, 1));
              PRAGMA user_version = 14;",
+        )?;
+    }
+    if version < 15 {
+        transaction.execute_batch(
+            "CREATE TABLE account_sequence (id INTEGER PRIMARY KEY CHECK (id = 1), last_id INTEGER NOT NULL);
+             INSERT INTO account_sequence SELECT 1, COALESCE(MAX(id), 0) FROM account;
+             PRAGMA user_version = 15;",
         )?;
     }
     transaction.commit()
@@ -263,6 +270,55 @@ pub(super) fn select_account(db: &mut Connection, id: AccountId) -> Result<Inbox
     set_active(&transaction, id)?;
     transaction.commit().map_err(|_| MailError::Storage)?;
     Ok(snapshot)
+}
+
+pub(super) fn remove_account(
+    db: &mut Connection,
+    id: AccountId,
+    remove_credentials: impl FnOnce(&Account, bool) -> Result<(), MailError>,
+) -> Result<(Option<Inbox>, String), MailError> {
+    db.pragma_update(None, "secure_delete", true)
+        .map_err(|_| MailError::Storage)?;
+    let transaction = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| MailError::Storage)?;
+    let account = account(&transaction, id)?.ok_or(MailError::NoAccount)?;
+    let legacy = transaction
+        .query_row(
+            "SELECT encrypted_password IS NULL OR legacy_cleanup_pending FROM account WHERE id = ?",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|_| MailError::Storage)?;
+    for statement in [
+        "DELETE FROM active_account WHERE account_id = ?",
+        "DELETE FROM outgoing_server WHERE account_id = ?",
+        "DELETE FROM inbox_headers WHERE account_id = ?",
+        "DELETE FROM account WHERE id = ?",
+    ] {
+        transaction
+            .execute(statement, [id])
+            .map_err(|_| MailError::Storage)?;
+    }
+    let remaining = match active_account_id(&transaction)? {
+        Some(active) => Some(active),
+        None => transaction
+            .query_row("SELECT id FROM account ORDER BY id LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|_| MailError::Storage)?,
+    };
+    let inbox = remaining
+        .map(|next| {
+            let inbox = snapshot_for(&transaction, next)?;
+            set_active(&transaction, next)?;
+            Ok(inbox)
+        })
+        .transpose()?;
+    remove_credentials(&account, legacy)?;
+    transaction.commit().map_err(|_| MailError::Storage)?;
+    Ok((inbox, account.email))
 }
 
 fn set_active(db: &Connection, id: AccountId) -> Result<(), MailError> {
@@ -541,10 +597,17 @@ fn insert_account(
     details: &Account,
     sealed: Option<Vec<u8>>,
 ) -> Result<AccountId, MailError> {
+    // Removed IDs must never be assigned to a new account while old commands are in flight.
+    let id: AccountId = db.query_row(
+        "UPDATE account_sequence SET last_id = last_id + 1 WHERE id = 1 AND last_id < 9223372036854775807 RETURNING last_id",
+        [],
+        |row| row.get(0),
+    ).map_err(|_| MailError::Storage)?;
     db.execute(
-        "INSERT INTO account (email, host, port, username, start_tls, encrypted_password)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO account (id, email, host, port, username, start_tls, encrypted_password)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
         params![
+            id,
             details.email,
             details.host,
             details.port,
@@ -553,7 +616,7 @@ fn insert_account(
             sealed
         ],
     )
-    .map(|_| db.last_insert_rowid())
+    .map(|_| id)
     .map_err(|_| MailError::Storage)
 }
 
@@ -699,6 +762,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_removal_clears_local_data_and_keeps_account_ids_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(&dir.path().join("mail.sqlite3")).unwrap();
+        let add = |db: &mut Connection, email: &str| {
+            let (account, outgoing) = super::super::discovery::gmail_servers(email);
+            save_new_account(db, dir.path(), account, &outgoing, "fixture", vec![])
+                .unwrap()
+                .account_id
+        };
+        let first = add(&mut db, "first@example.test");
+        let second = add(&mut db, "second@example.test");
+        let third = add(&mut db, "third@example.test");
+        for statement in [
+            "INSERT INTO inbox_headers (account_id, uid_validity, uid, sender, address, subject, unread, starred) VALUES (?, 1, 1, 'Sender', 'from@example.test', 'Subject', 1, 0)",
+            "INSERT INTO opened_messages VALUES (?, 'INBOX', 1, 1, x'00')",
+            "INSERT INTO inbox_sync_state VALUES (?, 1, 1)",
+            "INSERT INTO notification_targets VALUES (x'00', ?, 1, 1, 100)",
+            "INSERT INTO scheduled_mail (account_id, scheduled_at, wake_at, state, subject, recipients, payload) VALUES (?, 100, 100, 'queued', 'Subject', 'to@example.test', x'00')",
+            "INSERT INTO recent_correspondents VALUES (?, 'from@example.test', 'from@example.test', 'Sender', 1)",
+        ] {
+            db.execute(statement, [third]).unwrap();
+        }
+        assert_eq!(
+            remove_account(&mut db, third, |_, _| Err(MailError::Credentials)).unwrap_err(),
+            MailError::Credentials
+        );
+        assert_eq!(active_account_id(&db).unwrap(), Some(third));
+        assert_eq!(
+            remove_account(&mut db, second, |_, _| Ok(()))
+                .unwrap()
+                .0
+                .unwrap()
+                .account_id,
+            third
+        );
+        let (next, _) = remove_account(&mut db, third, |account, legacy| {
+            assert_eq!(account.email, "third@example.test");
+            assert!(!legacy);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(next.unwrap().account_id, first);
+        for table in [
+            "outgoing_server",
+            "inbox_headers",
+            "opened_messages",
+            "inbox_sync_state",
+            "notification_targets",
+            "scheduled_mail",
+            "recent_correspondents",
+        ] {
+            let remaining: i64 = db
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?"),
+                    [third],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining, 0, "{table}");
+        }
+        assert!(remove_account(&mut db, first, |_, _| Ok(()))
+            .unwrap()
+            .0
+            .is_none());
+        assert!(snapshot(&mut db).unwrap().is_none());
+        assert!(add(&mut db, "fourth@example.test") > third);
+    }
+
+    #[test]
     fn persists_opened_content_across_restarts_and_scopes_it_to_the_mailbox_generation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("mail.sqlite3");
@@ -714,6 +846,7 @@ mod tests {
         };
         let first = insert_account(&db, &account("first@example.test"), None).unwrap();
         let second = insert_account(&db, &account("second@example.test"), None).unwrap();
+        db.execute("DROP TABLE account_sequence", []).unwrap();
         migrate(&mut db).unwrap();
         let key = MessageKey {
             uid_validity: 8,

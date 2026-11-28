@@ -1,8 +1,8 @@
 use super::{
     database, foreground_imap, imap, notifications, storage, stored_connection,
-    update_unread_badge, AccountId, Inbox, MailError, MailOperations,
+    update_unread_badge, AccountId, ImapSessions, Inbox, MailError, MailOperations,
 };
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     sync::Notify,
@@ -14,6 +14,7 @@ const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 const MIN_IDLE_INTERVAL: Duration = Duration::from_secs(10);
 const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 const INBOX_CHANGED: &str = "mail:inbox-changed";
+const WAKE_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct InboxSync {
@@ -24,6 +25,25 @@ impl InboxSync {
     pub(crate) fn request_refresh(&self) {
         self.changed.notify_one();
     }
+}
+
+pub(crate) async fn watch_for_wake(app: AppHandle) {
+    // Sample wall time only; IMAP IDLE remains the normal source of mail updates.
+    let mut last_sample = SystemTime::now();
+    loop {
+        sleep(WAKE_SAMPLE_INTERVAL).await;
+        let now = SystemTime::now();
+        if missed_wake_sample(last_sample, now) {
+            app.state::<ImapSessions>().clear();
+            app.state::<InboxSync>().request_refresh();
+        }
+        last_sample = now;
+    }
+}
+
+fn missed_wake_sample(previous: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(previous)
+        .is_ok_and(|elapsed| elapsed >= WAKE_SAMPLE_INTERVAL * 2)
 }
 
 pub(super) async fn refresh(
@@ -145,5 +165,13 @@ mod tests {
         assert_eq!(retry_delay(1), Duration::from_secs(30));
         assert_eq!(retry_delay(2), Duration::from_secs(60));
         assert_eq!(retry_delay(u32::MAX), RETRY_MAX);
+    }
+
+    #[test]
+    fn requests_reconnection_after_a_sleep_gap_but_not_normal_timer_ticks() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(120);
+        assert!(!missed_wake_sample(now, now + WAKE_SAMPLE_INTERVAL));
+        assert!(!missed_wake_sample(now, now - WAKE_SAMPLE_INTERVAL));
+        assert!(missed_wake_sample(now, now + Duration::from_secs(3600)));
     }
 }

@@ -1,4 +1,4 @@
-import { Bell, Check, Plus, Settings2, Signature, UserRound, X } from 'lucide-react';
+import { Bell, Check, Plus, Settings2, Signature, Trash2, UserRound, X } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useLabels } from '../../app/i18n';
 import { LanguageSelect } from '../../app/LanguageSelect';
@@ -10,10 +10,11 @@ import { IconButton } from '../../components/ui/Controls';
 import { ScrollArea } from '../../components/ui/ScrollArea';
 import { AccountSignature, type SignatureSetting } from './AccountSignature';
 import { SettingsSection } from './SettingsSection';
+import { RemoveAccountDialog } from './RemoveAccountDialog';
 import { AccountSetup } from '../accounts/AccountSetup';
 import { connectGmailAccount, imapErrorMessage, type ConnectedAccount, type ConnectedInbox } from '../accounts/imap-api';
 
-export function SettingsDrawer({ accountId, signature, onSignatureSaved, connectedEmail, accounts, accountsLoadFailed, preferences, themeId, onUpdate, onClose, onAccountChanged, onAccountSwitch, onGoogleReconnected }: {
+export function SettingsDrawer({ accountId, signature, onSignatureSaved, connectedEmail, accounts, accountsLoadFailed, preferences, themeId, onUpdate, onClose, onAccountChanged, onAccountSwitch, onAccountRemove, onGoogleReconnected }: {
   accountId: number;
   signature: SignatureSetting;
   onSignatureSaved: (signature: SignatureSetting) => void;
@@ -26,6 +27,7 @@ export function SettingsDrawer({ accountId, signature, onSignatureSaved, connect
   onClose: () => void;
   onAccountChanged: (inbox: ConnectedInbox) => void;
   onAccountSwitch: (id: number) => Promise<void>;
+  onAccountRemove: (id: number) => Promise<void>;
   onGoogleReconnected?: (inbox: ConnectedInbox) => void;
 }) {
   const labels = useLabels();
@@ -35,6 +37,7 @@ export function SettingsDrawer({ accountId, signature, onSignatureSaved, connect
   const accountPending = useRef(false);
   const [accountOperation, setAccountOperation] = useState<'switch' | 'reconnect'>();
   const [addingAccount, setAddingAccount] = useState(false);
+  const [removingAccount, setRemovingAccount] = useState<ConnectedAccount>();
   const [reconnected, setReconnected] = useState(false);
   const [accountError, setAccountError] = useState<unknown>();
 
@@ -46,7 +49,7 @@ export function SettingsDrawer({ accountId, signature, onSignatureSaved, connect
   }, []);
 
   function close() {
-    if (accountPending.current || addingAccount) return;
+    if (accountPending.current || addingAccount || removingAccount) return;
     dialog.current?.close();
     onClose();
   }
@@ -82,16 +85,21 @@ export function SettingsDrawer({ accountId, signature, onSignatureSaved, connect
               <IconButton ref={addButton} className="settings-add-account" label={labels.accountSetup.addAccount}
                 icon={Plus} aria-haspopup="dialog" disabled={Boolean(accountOperation)} onClick={() => setAddingAccount(true)} />
               <div className="settings-account-list" role="group" aria-label={labels.selectAccount}>
-                {accounts.map(({ id, email }) => (
-                  <button key={id} type="button" className="settings-account" aria-pressed={id === accountId}
-                    disabled={Boolean(accountOperation)} onClick={() => {
-                      if (id !== accountId) void runAccountOperation('switch', () => onAccountSwitch(id));
-                    }}>
-                    <span className="account-icon" aria-hidden="true"><UserRound size={19} /></span>
-                    <span className="account-copy"><strong>{email}</strong>
-                      {id === accountId && <small>{labels.activeAccount}</small>}</span>
-                    {id === accountId && <Check size={16} className="settings-account-check" aria-hidden="true" />}
-                  </button>
+                {accounts.map((account) => (
+                  <div key={account.id} className="settings-account-row">
+                    <button type="button" className="settings-account" aria-pressed={account.id === accountId}
+                      disabled={Boolean(accountOperation)} onClick={() => {
+                        if (account.id !== accountId) void runAccountOperation('switch', () => onAccountSwitch(account.id));
+                      }}>
+                      <span className="account-icon" aria-hidden="true"><UserRound size={19} /></span>
+                      <span className="account-copy"><strong>{account.email}</strong>
+                        {account.id === accountId && <small>{labels.activeAccount}</small>}</span>
+                      {account.id === accountId && <Check size={16} className="settings-account-check" aria-hidden="true" />}
+                    </button>
+                    <IconButton label={labels.removeAccountLabel(account.email)} tooltip="bottom"
+                      icon={Trash2} aria-haspopup="dialog" disabled={Boolean(accountOperation)}
+                      onClick={() => setRemovingAccount(account)} />
+                  </div>
                 ))}
               </div>
               {accountsLoadFailed && <p className="account-setup-hint" role="status">{labels.accountsLoadFailed}</p>}
@@ -146,5 +154,11 @@ export function SettingsDrawer({ accountId, signature, onSignatureSaved, connect
       setAddingAccount(false);
       requestAnimationFrame(() => addButton.current?.focus());
     }} />}
+    {removingAccount && <RemoveAccountDialog email={removingAccount.email} onClose={() => setRemovingAccount(undefined)}
+      onRemove={async () => {
+        await onAccountRemove(removingAccount.id);
+        setRemovingAccount(undefined);
+        requestAnimationFrame(() => addButton.current?.focus());
+      }} />}
   </>;
 }

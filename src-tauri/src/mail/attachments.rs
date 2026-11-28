@@ -1,8 +1,9 @@
-use super::MailError;
+use super::{AccountId, MailError};
 use async_imap::imap_proto::{BodyContentCommon, BodyParams, BodyStructure, ContentEncoding};
 use mail_parser::{Encoding, MessageParser};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -122,34 +123,42 @@ fn can_open(name: &str) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct AttachmentPreviews(Mutex<Option<tempfile::TempDir>>);
+pub(crate) struct AttachmentPreviews(Mutex<HashMap<AccountId, tempfile::TempDir>>);
 
 impl AttachmentPreviews {
     pub(crate) fn cleanup(&self) {
-        if let Ok(mut directory) = self.0.lock() {
-            directory.take();
+        if let Ok(mut directories) = self.0.lock() {
+            directories.clear();
         }
     }
 
-    pub(super) fn open(&self, attachment: &Attachment, bytes: &[u8]) -> Result<(), MailError> {
+    pub(super) fn cleanup_account(&self, account: AccountId) {
+        if let Ok(mut directories) = self.0.lock() {
+            directories.remove(&account);
+        }
+    }
+
+    pub(super) fn open(
+        &self,
+        account: AccountId,
+        attachment: &Attachment,
+        bytes: &[u8],
+    ) -> Result<(), MailError> {
         if !attachment.can_open {
             return Err(MailError::AttachmentOpenUnsupported);
         }
         let directory = {
-            let mut directory = self.0.lock().map_err(|_| MailError::AttachmentOpen)?;
-            if directory.is_none() {
-                *directory = Some(
+            let mut directories = self.0.lock().map_err(|_| MailError::AttachmentOpen)?;
+            let directory = match directories.entry(account) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
                     tempfile::Builder::new()
                         .prefix("lusi-attachments-")
                         .tempdir()
                         .map_err(|_| MailError::AttachmentOpen)?,
-                );
-            }
-            directory
-                .as_ref()
-                .ok_or(MailError::AttachmentOpen)?
-                .path()
-                .to_owned()
+                ),
+            };
+            directory.path().to_owned()
         };
         let file = save(&directory, attachment, bytes).map_err(|_| MailError::AttachmentOpen)?;
         if launch(&file).is_err() {

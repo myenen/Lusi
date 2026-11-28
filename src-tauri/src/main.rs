@@ -38,6 +38,7 @@ fn main() -> tauri::Result<()> {
                 log::warn!("Could not initialize Lusi's system tray: {error}");
             }
             tauri::async_runtime::spawn(mail::sync::run(app.handle().clone()));
+            tauri::async_runtime::spawn(mail::sync::watch_for_wake(app.handle().clone()));
             tauri::async_runtime::spawn(mail::scheduled::run(app.handle().clone()));
             Ok(())
         })
@@ -48,6 +49,7 @@ fn main() -> tauri::Result<()> {
             mail::notifications::take_notification_open,
             mail::list_connected_accounts,
             mail::switch_connected_account,
+            mail::remove_connected_account,
             mail::discovery::discover_imap_settings,
             mail::check_imap_settings,
             mail::connect_imap_account,

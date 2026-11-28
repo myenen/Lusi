@@ -1,12 +1,18 @@
 use super::{address_domain, discovery::is_gmail_domain, Inbox, MailError};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use reqwest::{Client, Response, Url};
+use reqwest::{Client, Response, StatusCode, Url};
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{de::DeserializeOwned, Deserialize};
-use std::{collections::HashMap, env, future::Future, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    future::Future,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -85,15 +91,27 @@ impl ClientConfig {
             .send()
             .await
             .map_err(|_| MailError::GoogleSignIn)?;
-        if !response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() {
             let error: TokenError = read_json(response).await?;
-            return Err(match error.error.as_str() {
-                "invalid_grant" => MailError::GoogleGrantExpired,
-                "invalid_client" | "unauthorized_client" => MailError::GoogleNotConfigured,
-                _ => MailError::GoogleSignIn,
-            });
+            return Err(token_error(
+                status,
+                &error.error,
+                parameters.contains(&("grant_type", "refresh_token")),
+            ));
         }
         read_json(response).await
+    }
+}
+
+fn token_error(status: StatusCode, error: &str, refreshing: bool) -> MailError {
+    match (status, error) {
+        (StatusCode::BAD_REQUEST, "invalid_grant") if refreshing => MailError::GoogleGrantExpired,
+        (
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED,
+            "invalid_client" | "unauthorized_client",
+        ) => MailError::GoogleNotConfigured,
+        _ => MailError::GoogleSignIn,
     }
 }
 
@@ -115,6 +133,13 @@ struct TokenResponse {
 pub(super) struct AccessToken {
     pub value: Zeroizing<String>,
     usable_until: Instant,
+    wall_expiry: SystemTime,
+}
+
+impl AccessToken {
+    fn is_usable(&self, now: Instant, wall_now: SystemTime) -> bool {
+        now < self.usable_until && wall_now < self.wall_expiry
+    }
 }
 
 impl TokenResponse {
@@ -136,11 +161,13 @@ impl TokenResponse {
         {
             return Err(MailError::GoogleConsent);
         }
+        let lifetime = Duration::from_secs(self.expires_in.min(3600).saturating_sub(60));
         Ok((
             AccessToken {
                 value: Zeroizing::new(self.access_token),
-                usable_until: Instant::now()
-                    + Duration::from_secs(self.expires_in.min(3600).saturating_sub(60)),
+                // Some monotonic clocks stop during system sleep, while Google's expiry keeps running.
+                usable_until: Instant::now() + lifetime,
+                wall_expiry: SystemTime::now() + lifetime,
             },
             self.refresh_token.map(Zeroizing::new),
         ))
@@ -158,9 +185,19 @@ pub(super) struct AuthorizedAccount {
 }
 
 #[derive(Default)]
-pub struct GmailSession(Mutex<HashMap<String, AccessToken>>);
+pub struct GmailSession(Arc<Mutex<HashMap<String, AccessToken>>>);
 
 impl GmailSession {
+    pub(super) async fn forget_account(
+        &self,
+        remove: impl Future<Output = Result<(Option<Inbox>, String), MailError>>,
+    ) -> Result<Option<Inbox>, MailError> {
+        let mut saved = self.0.lock().await;
+        let (inbox, email) = remove.await?;
+        saved.remove(&email);
+        Ok(inbox)
+    }
+
     pub(super) async fn save_authorized(
         &self,
         email: String,
@@ -174,13 +211,27 @@ impl GmailSession {
     }
 
     pub(super) async fn access(&self, email: &str) -> Result<Zeroizing<String>, MailError> {
-        let mut saved = self.0.lock().await;
+        let mut saved = self.0.clone().lock_owned().await;
         if let Some(token) = saved
             .get(email)
-            .filter(|token| token.usable_until > Instant::now())
+            .filter(|token| token.is_usable(Instant::now(), SystemTime::now()))
         {
             return Ok(token.value.clone());
         }
+        let email = email.to_owned();
+        // IDLE can be interrupted by a refresh request. Let the exchange finish independently
+        // so a rotated refresh token is stored even if its caller stops waiting.
+        tauri::async_runtime::spawn(async move {
+            let access = Self::refresh(&email).await?;
+            let value = access.value.clone();
+            saved.insert(email, access);
+            Ok(value)
+        })
+        .await
+        .map_err(|_| MailError::GoogleSignIn)?
+    }
+
+    async fn refresh(email: &str) -> Result<AccessToken, MailError> {
         let config = ClientConfig::load()?;
         let keyring_email = email.to_owned();
         let refresh = tauri::async_runtime::spawn_blocking(move || {
@@ -201,15 +252,17 @@ impl GmailSession {
                 .await
                 .map_err(|_| MailError::Credentials)??;
         }
-        let value = access.value.clone();
-        saved.insert(email.into(), access);
-        Ok(value)
+        Ok(access)
     }
 }
 
 fn keyring_entry(email: &str) -> Result<keyring::Entry, MailError> {
     keyring::Entry::new("dev.minimalmail.desktop.oauth.gmail", email)
         .map_err(|_| MailError::Credentials)
+}
+
+pub(super) fn remove_refresh(email: &str) -> Result<(), MailError> {
+    super::delete_credential(keyring_entry(email)?).map_err(|_| MailError::Credentials)
 }
 
 pub(super) fn store_refresh(email: &str, refresh: &str) -> Result<(), MailError> {
@@ -448,6 +501,37 @@ async fn read_json<T: DeserializeOwned>(mut response: Response) -> Result<T, Mai
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sleep_gap_consumes_the_access_token_lifetime() {
+        let monotonic = Instant::now();
+        let wall = SystemTime::now();
+        let lifetime = Duration::from_secs(60);
+        let token = AccessToken {
+            value: Zeroizing::new("fixture".into()),
+            usable_until: monotonic + lifetime,
+            wall_expiry: wall + lifetime,
+        };
+        assert!(token.is_usable(monotonic, wall));
+        assert!(!token.is_usable(monotonic, wall + lifetime));
+        assert!(!token.is_usable(monotonic + lifetime, wall));
+    }
+
+    #[test]
+    fn requires_renewed_consent_only_for_a_rejected_refresh_grant() {
+        assert_eq!(
+            token_error(StatusCode::BAD_REQUEST, "invalid_grant", true),
+            MailError::GoogleGrantExpired
+        );
+        assert_eq!(
+            token_error(StatusCode::BAD_REQUEST, "invalid_grant", false),
+            MailError::GoogleSignIn
+        );
+        assert_eq!(
+            token_error(StatusCode::SERVICE_UNAVAILABLE, "invalid_grant", true),
+            MailError::GoogleSignIn
+        );
+    }
 
     #[test]
     fn uses_s256_offline_access_and_the_mail_scope() {

@@ -143,6 +143,7 @@ export const inboxFolder: MailFolder = { id: 'INBOX', name: 'INBOX', kind: 'inbo
 export const loadConnectedInbox = () => invoke<ConnectedInbox | null>('load_connected_inbox');
 export const listConnectedAccounts = () => invoke<ConnectedAccount[]>('list_connected_accounts');
 export const switchConnectedAccount = (accountId: number) => invoke<ConnectedInbox>('switch_connected_account', { accountId });
+export const removeConnectedAccount = (accountId: number) => invoke<ConnectedInbox | null>('remove_connected_account', { accountId });
 export const discoverImapSettings = (email: string) => invoke<DiscoveredImap | null>('discover_imap_settings', { email });
 export const checkImapSettings = (account: ImapAccount, outgoing: SmtpSettings) => invoke<void>('check_imap_settings', { account, outgoing });
 export const connectImapAccount = (account: ImapAccount, outgoing: SmtpSettings, password: string) =>

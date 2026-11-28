@@ -3,7 +3,7 @@ use async_imap::Session;
 use std::{
     fmt::Debug,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -31,6 +31,7 @@ struct CachedConnection<T: AsyncRead + AsyncWrite + Unpin + Debug> {
     account: AccountId,
     generation: u64,
     used_at: Instant,
+    wall_used_at: SystemTime,
     connection: Connection<T>,
 }
 
@@ -72,6 +73,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> SessionCache<T> {
                 if cached.account == account
                     && cached.generation == generation
                     && cached.used_at.elapsed() < REUSE_WINDOW
+                    && cached.wall_used_at.elapsed().is_ok_and(|elapsed| elapsed < REUSE_WINDOW)
                     // Probe before any command that could change server state.
                     && matches!(
                         timeout(PROBE_TIMEOUT, cached.connection.session.run_command_and_check_ok("NOOP")).await,
@@ -98,6 +100,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> SessionCache<T> {
                 account,
                 generation,
                 used_at: Instant::now(),
+                wall_used_at: SystemTime::now(),
                 connection,
             });
         }

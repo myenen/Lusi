@@ -7,7 +7,7 @@ import { AccountSetup } from '../features/accounts/AccountSetup';
 import {
   imapErrorMessage, inboxFolder, listConnectedAccounts, listConnectedFolders, loadConnectedInbox, onInboxSync, onNotificationOpen, onNotificationReady, readConnectedFolder,
   onScheduledChanged, takeNotificationOpen,
-  refreshConnectedInbox, switchConnectedAccount, updateConnectedMessage, updateConnectedMessages,
+  refreshConnectedInbox, removeConnectedAccount, switchConnectedAccount, updateConnectedMessage, updateConnectedMessages,
   type ConnectedAccount, type ConnectedInbox, type GmailCategory, type ImapHeader, type MessageAction, type MessageKey, type NotificationOpen, type OpenedMessage, type SentCopyStatus,
 } from '../features/accounts/imap-api';
 import { draftBodyWithSignature } from '../features/mail/compose-html';
@@ -63,6 +63,7 @@ export function App() {
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [sentRevisions, setSentRevisions] = useState<Record<number, number>>({});
   const deliverySequence = useRef(0);
+  const removedAccounts = useRef(new Set<number>());
   const [accountLoadFailed, setAccountLoadFailed] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [notification, setNotification] = useState<NotificationOpen>();
@@ -96,7 +97,7 @@ export function App() {
     if (!desktop) return;
     let active = true;
     function applyTarget(target: NotificationOpen) {
-      if (!active) return;
+      if (!active || removedAccounts.current.has(target.inbox.accountId)) return;
       openingNotification.current = true;
       setAccountLoadFailed(false);
       setNotification(target);
@@ -127,12 +128,33 @@ export function App() {
     setDeliveries((current) => [...current.filter(({ id }) => id !== replacedId), job]);
     void submit().then((copy) => {
       setDeliveries((current) => current.filter((entry) => entry !== job));
+      if (removedAccounts.current.has(accountId)) return;
       setSentRevisions((current) => ({ ...current, [accountId]: (current[accountId] ?? 0) + 1 }));
       confirmed(copy);
     }, (error: unknown) => {
       setDeliveries((current) => current.map((entry) => entry === job
         ? { ...job, error: typeof error === 'string' ? error : 'unknown' } : entry));
     });
+  }
+
+  async function removeAccount(accountId: number) {
+    const next = await removeConnectedAccount(accountId);
+    removedAccounts.current.add(accountId);
+    setAccountDrafts((current) => {
+      const remaining = { ...current };
+      delete remaining[accountId];
+      return remaining;
+    });
+    setSentRevisions((current) => {
+      const remaining = { ...current };
+      delete remaining[accountId];
+      return remaining;
+    });
+    setDeliveries((current) => current.filter((job) => job.accountId !== accountId));
+    setNotification((current) => current?.inbox.accountId === accountId ? undefined : current);
+    setStartupAccountId((current) => current === accountId ? undefined : current);
+    if (!next) setScheduledOpen(false);
+    setInbox((current) => current?.accountId === next?.accountId ? current : next);
   }
 
   return (
@@ -153,6 +175,7 @@ export function App() {
           ? <MailboxWorkspace key={inbox.accountId} ui={ui} themeId={themeId} colorScheme={colorScheme}
             inbox={inbox} notification={notification?.inbox.accountId === inbox.accountId ? notification : undefined}
             scheduledOpen={scheduledOpen} onScheduledViewChange={setScheduledOpen}
+            onAccountRemove={removeAccount}
             syncOnOpen={startupAccountId === inbox.accountId} onAccountChanged={(updated) => {
               setNotification(undefined);
               setStartupAccountId(undefined);
@@ -166,9 +189,12 @@ export function App() {
             forgetDelivery={(id) => setDeliveries((current) => current.filter((entry) => entry.id !== id))}
             sentRevision={sentRevisions[inbox.accountId] ?? 0}
             drafts={accountDrafts[inbox.accountId] ?? noDrafts}
-            setDrafts={(update) => setAccountDrafts((current) => ({
-              ...current, [inbox.accountId]: update(current[inbox.accountId] ?? noDrafts),
-            }))} />
+            setDrafts={(update) => {
+              if (removedAccounts.current.has(inbox.accountId)) return;
+              setAccountDrafts((current) => ({
+                ...current, [inbox.accountId]: update(current[inbox.accountId] ?? noDrafts),
+              }));
+            }} />
           : <AccountSetup hasMacTitleBar={hasMacTitleBar} desktop={desktop}
             onConnected={setInbox} />)}
         {error && <p className="preference-error" role="status">{labels.preferenceErrors[error]}</p>}
@@ -177,7 +203,7 @@ export function App() {
   );
 }
 
-function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncOnOpen, onAccountChanged, onRefresh, drafts, setDrafts, scheduledOpen, onScheduledViewChange, deliveries, queueDelivery, forgetDelivery, sentRevision }: {
+function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncOnOpen, onAccountChanged, onAccountRemove, onRefresh, drafts, setDrafts, scheduledOpen, onScheduledViewChange, deliveries, queueDelivery, forgetDelivery, sentRevision }: {
   ui: ReturnType<typeof useUiPreferences>;
   themeId: string;
   colorScheme: 'light' | 'dark';
@@ -187,6 +213,7 @@ function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncO
   scheduledOpen: boolean;
   onScheduledViewChange: (open: boolean) => void;
   onAccountChanged: (inbox: ConnectedInbox) => void;
+  onAccountRemove: (id: number) => Promise<void>;
   onRefresh: Dispatch<SetStateAction<ConnectedInbox>>;
   drafts: Record<string, Draft>;
   deliveries: Delivery[];
@@ -422,8 +449,10 @@ function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncO
         setSelection((current) => current && new Set([...current].filter((id) => visibleIds.has(id))));
       }
     }
-    if (category && !scheduledOpen && (changedWindow || updated.headers.some((header, index) =>
-      header.unread !== inbox.headers[index]?.unread || header.starred !== inbox.headers[index]?.starred))) {
+    const failedSearch = serverFiltered && search.error !== undefined && search.headers === undefined;
+    const changedCategory = category && (changedWindow || updated.headers.some((header, index) =>
+      header.unread !== inbox.headers[index]?.unread || header.starred !== inbox.headers[index]?.starred));
+    if (!scheduledOpen && (failedSearch || changedCategory)) {
       search.retry();
     }
     replaceInbox(updated);
@@ -841,6 +870,11 @@ function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncO
       </div>
       {settingsOpen && <SettingsDrawer accountId={accountId} signature={signature} onSignatureSaved={setSignature} connectedEmail={inbox.email} preferences={preferences} themeId={themeId} onUpdate={update} onAccountChanged={onAccountChanged}
         accounts={savedAccounts} accountsLoadFailed={accountsLoadFailed} onAccountSwitch={switchAccount}
+        onAccountRemove={async (id) => {
+          await onAccountRemove(id);
+          setAccounts((current) => current?.filter((account) => account.id !== id));
+          setAccountsAttempt((attempt) => attempt + 1);
+        }}
         onGoogleReconnected={inbox.oauthProvider === 'gmail' ? (updated) => {
           older.reset();
           replaceInbox(updated);

@@ -33,6 +33,58 @@ function openSettings(name = 'Settings') {
 }
 
 describe('account setup', () => {
+  it('requires confirmation, keeps the account on error, then switches or opens setup', async () => {
+    let accounts = [
+      { accountId: 1, email: 'first@example.test', headers: [] },
+      { accountId: 2, email: 'second@example.test', headers: [] },
+    ];
+    let failRemoval = true;
+    const invoke = vi.fn(async (command: string, args?: { accountId: number }) => {
+      switch (command) {
+        case 'load_ui_preferences': return { systemLocale: 'en' };
+        case 'load_connected_inbox':
+        case 'refresh_connected_inbox': return accounts[0];
+        case 'list_connected_accounts': return accounts.map(({ accountId, email }) => ({ id: accountId, email }));
+        case 'list_connected_folders': return [];
+        case 'remove_connected_account':
+          if (failRemoval) throw 'accountRemovalBusy';
+          accounts = accounts.filter(({ accountId }) => accountId !== args?.accountId);
+          return accounts[0] ?? null;
+        default: throw new Error('Unexpected Tauri command');
+      }
+    });
+    vi.stubGlobal('isTauri', true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Inbox' });
+
+    function confirm(email: string) {
+      fireEvent.click(screen.getByRole('button', { name: `Remove account ${email}` }));
+      return within(screen.getByRole('dialog', { name: 'Remove account' }));
+    }
+    const settings = within(openSettings());
+    fireEvent.click(settings.getByRole('button', { name: 'Account Center' }));
+    let dialog = confirm('first@example.test');
+    expect(dialog.getByRole<HTMLButtonElement>('button', { name: 'Remove account' }).disabled).toBe(true);
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+    expect(invoke).not.toHaveBeenCalledWith('remove_connected_account', expect.anything(), undefined);
+    dialog = confirm('first@example.test');
+    fireEvent.click(dialog.getByRole('checkbox'));
+    fireEvent.click(dialog.getByRole('button', { name: 'Remove account' }));
+    expect(await dialog.findByRole('alert')).toHaveProperty('textContent', expect.stringContaining('Lusi is sending mail'));
+    expect(settings.getByText('first@example.test')).toBeTruthy();
+
+    failRemoval = false;
+    fireEvent.click(dialog.getByRole('button', { name: 'Remove account' }));
+    expect(await screen.findByText('second@example.test')).toBeTruthy();
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).toBeNull();
+    fireEvent.click(within(openSettings()).getByRole('button', { name: 'Account Center' }));
+    dialog = confirm('second@example.test');
+    fireEvent.click(dialog.getByRole('checkbox'));
+    fireEvent.click(dialog.getByRole('button', { name: 'Remove account' }));
+    expect(await screen.findByRole('heading', { name: 'Set up your email' })).toBeTruthy();
+  });
+
   it('starts in light Liquid Glass even on a dark system', () => {
     vi.stubGlobal('matchMedia', (query: string) => ({
       matches: query === '(prefers-color-scheme: dark)',
@@ -336,6 +388,29 @@ function mockMailEvents(invoke: ReturnType<typeof mockMailbox>) {
 }
 
 describe('connected mailbox', () => {
+  it('retries a failed search when the active inbox reconnects with the same cached headers', async () => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    let online = false;
+    const inbox = { accountId: 1, email: 'mail@example.test', headers: [fixtureHeader], canSend: true };
+    invoke.mockImplementation(async (command, args) => {
+      if (!online && command === 'refresh_connected_inbox') throw 'network';
+      if (command !== 'search_connected_messages') return fallback(command, args);
+      if (!online) throw 'network';
+      return { headers: [{ ...fixtureHeader, subject: 'Inbox recovered from server' }], nextCursor: null };
+    });
+    const receive = mockMailEvents(invoke);
+    render(<App />);
+    fireEvent.change(await screen.findByRole('searchbox'), { target: { value: 'Inbox' } });
+    expect(await screen.findByText(/Server search is unavailable/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Inbox message/ })).toBeTruthy();
+    online = true;
+    await act(async () => receive('mail:inbox-changed', inbox));
+    expect(await screen.findByRole('button', { name: /Inbox recovered from server/ })).toBeTruthy();
+    expect(screen.queryByText(/Server search is unavailable/)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('opens the Inbox, compose and settings through native tray actions', async () => {
     const receive = mockMailEvents(mockMailbox());
     render(<App />);
@@ -917,7 +992,7 @@ describe('connected mailbox', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh messages' }));
     const settings = within(openSettings());
     fireEvent.click(settings.getByRole('button', { name: 'Account Center' }));
-    expect((await settings.findByRole('button', { name: /second@gmail.com/ })).getAttribute('aria-pressed')).toBe('true');
+    expect(await settings.findByRole('button', { name: /second@gmail.com/, pressed: true })).toBeTruthy();
     fireEvent.click(settings.getByRole('button', { name: first.email }));
     await screen.findByRole('button', { name: /Inbox message/ });
     expect(invoke).toHaveBeenCalledWith('switch_connected_account', { accountId: 1 }, undefined);

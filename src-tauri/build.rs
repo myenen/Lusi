@@ -6,6 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "take_notification_open",
         "list_connected_accounts",
         "switch_connected_account",
+        "remove_connected_account",
         "discover_imap_settings",
         "check_imap_settings",
         "connect_imap_account",
