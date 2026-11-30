@@ -2,11 +2,14 @@ use super::{
     database, foreground_imap, imap, notifications, storage, stored_connection,
     update_unread_badge, AccountId, ImapSessions, Inbox, MailError, MailOperations,
 };
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime},
+};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     sync::Notify,
-    time::{sleep, timeout},
+    time::{sleep, sleep_until, timeout, Instant},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(120);
@@ -15,15 +18,58 @@ const MIN_IDLE_INTERVAL: Duration = Duration::from_secs(10);
 const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 const INBOX_CHANGED: &str = "mail:inbox-changed";
 const WAKE_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+const RECONCILE_WINDOW: Duration = Duration::from_millis(750);
 
 #[derive(Default)]
 pub(crate) struct InboxSync {
     changed: Notify,
+    reconcile: Notify,
+    revision: AtomicU64,
 }
 
 impl InboxSync {
     pub(crate) fn request_refresh(&self) {
         self.changed.notify_one();
+    }
+
+    pub(super) fn request_reconciliation(&self) {
+        self.reconcile.notify_one();
+    }
+
+    pub(super) fn invalidate_snapshot(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn snapshot_revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn can_commit_snapshot(&self, revision: u64) -> bool {
+        if revision == self.snapshot_revision() {
+            return true;
+        }
+        self.request_reconciliation();
+        false
+    }
+
+    async fn wait_for_reconciliation(&self, window: Duration) {
+        self.reconcile.notified().await;
+        let deadline = Instant::now() + window;
+        loop {
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => return,
+                _ = self.reconcile.notified() => {}
+            }
+        }
+    }
+}
+
+pub(crate) async fn coalesce_reconciliations(app: AppHandle) {
+    let worker = app.state::<InboxSync>();
+    loop {
+        worker.wait_for_reconciliation(RECONCILE_WINDOW).await;
+        worker.request_refresh();
     }
 }
 
@@ -52,7 +98,13 @@ pub(super) async fn refresh(
     background: bool,
 ) -> Result<Inbox, MailError> {
     let operations = app.state::<MailOperations>();
-    let _operation = operations.mailbox.lock().await;
+    let worker = app.state::<InboxSync>();
+    let guard = if background {
+        None
+    } else {
+        Some(operations.mailbox.lock().await)
+    };
+    let revision = worker.snapshot_revision();
     if background && !database(app, move |db, _| storage::is_active(db, account_id)).await? {
         return Err(MailError::NoAccount);
     }
@@ -65,6 +117,24 @@ pub(super) async fn refresh(
             imap::refresh_inbox(connection, &cached.headers).await
         })
         .await?
+    };
+    // Background IMAP runs independently. Serialize only the commit and discard a
+    // snapshot if a foreground update could have changed its headers or unread count.
+    let _operation = match guard {
+        Some(guard) => {
+            worker.invalidate_snapshot();
+            guard
+        }
+        None => {
+            let guard = operations.mailbox.lock().await;
+            if !database(app, move |db, _| storage::is_active(db, account_id)).await? {
+                return Err(MailError::NoAccount);
+            }
+            if !worker.can_commit_snapshot(revision) {
+                return Ok(cached);
+            }
+            guard
+        }
     };
     let changed = headers != cached.headers;
     let (headers, newly_unread) = database(app, move |db, _| {
@@ -165,6 +235,44 @@ mod tests {
         assert_eq!(retry_delay(1), Duration::from_secs(30));
         assert_eq!(retry_delay(2), Duration::from_secs(60));
         assert_eq!(retry_delay(u32::MAX), RETRY_MAX);
+    }
+
+    #[tokio::test]
+    async fn rejects_an_inflight_snapshot_after_a_local_change_and_requests_a_new_one() {
+        let worker = InboxSync::default();
+        let revision = worker.snapshot_revision();
+        assert!(worker.can_commit_snapshot(revision));
+        worker.invalidate_snapshot();
+        assert!(!worker.can_commit_snapshot(revision));
+        timeout(Duration::from_secs(1), worker.reconcile.notified())
+            .await
+            .unwrap();
+        assert!(worker.can_commit_snapshot(worker.snapshot_revision()));
+    }
+
+    #[tokio::test]
+    async fn drains_multiple_requests_into_one_reconciliation_window() {
+        let worker = InboxSync::default();
+        worker.request_reconciliation();
+        let (_, ()) = tokio::join!(
+            worker.wait_for_reconciliation(Duration::from_millis(30)),
+            async {
+                worker.request_reconciliation();
+                worker.request_reconciliation();
+            }
+        );
+        assert!(
+            timeout(Duration::from_millis(15), worker.reconcile.notified())
+                .await
+                .is_err()
+        );
+        worker.request_reconciliation();
+        timeout(
+            Duration::from_secs(1),
+            worker.wait_for_reconciliation(Duration::ZERO),
+        )
+        .await
+        .unwrap();
     }
 
     #[test]

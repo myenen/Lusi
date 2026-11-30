@@ -387,23 +387,13 @@ pub(super) async fn message(
     connection: &mut ImapConnection,
     folder: &str,
     key: MessageKey,
-) -> Result<(OpenedMessage, Option<u32>), MailError> {
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let (message, marked_read) = open_in_session(
-        &mut connection.session,
-        folder,
-        key,
-        &connection.email,
-        deadline,
+) -> Result<OpenedMessage, MailError> {
+    timeout(
+        REQUEST_TIMEOUT,
+        fetch_message(&mut connection.session, folder, key, &connection.email),
     )
-    .await?;
-    connection.reusable = message.seen_error.is_none();
-    let unread = if marked_read {
-        connection_unread(connection, folder).await
-    } else {
-        None
-    };
-    Ok((message, unread))
+    .await
+    .map_err(|_| MailError::Timeout)?
 }
 
 async fn connection_unread(connection: &mut ImapConnection, folder: &str) -> Option<u32> {
@@ -503,33 +493,6 @@ async fn fetch_attachment<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::D
     ))
 }
 
-async fn open_in_session<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(
-    session: &mut Session<T>,
-    folder: &str,
-    key: MessageKey,
-    email: &str,
-    deadline: Instant,
-) -> Result<(OpenedMessage, bool), MailError> {
-    let mut message = timeout_at(deadline, fetch_message(session, folder, key, email))
-        .await
-        .map_err(|_| MailError::Timeout)??;
-    let was_unread = !message.seen;
-    if was_unread {
-        match timeout(
-            Duration::from_secs(4),
-            change_message(session, folder, key, MessageAction::Read, None),
-        )
-        .await
-        {
-            Ok(Ok(())) => message.seen = true,
-            Ok(Err(error)) => message.seen_error = Some(error),
-            Err(_) => message.seen_error = Some(MailError::Timeout),
-        }
-    }
-    let marked_read = was_unread && message.seen;
-    Ok((message, marked_read))
-}
-
 pub(super) async fn apply_action(
     connection: &mut ImapConnection,
     folder: &str,
@@ -602,26 +565,55 @@ async fn change_selected_batch<T: AsyncRead + AsyncWrite + Unpin + Send + std::f
     destination: Option<&str>,
     deadline: Instant,
 ) -> BatchActionResult {
-    let mut updated = Vec::with_capacity(keys.len());
-    for &key in keys {
-        let result = timeout_at(
-            deadline,
-            change_selected_message(session, key.uid, action, destination),
-        )
-        .await
-        .unwrap_or(Err(MailError::ActionFailed));
-        if let Err(error) = result {
+    let all_uids = action_uid_set(keys);
+    let present = match timeout_at(deadline, action_uids_present(session, &all_uids)).await {
+        Ok(Ok(present)) => present,
+        _ => {
             return BatchActionResult {
-                updated,
-                error: Some(error),
-            };
+                updated: vec![],
+                error: Some(MailError::ActionFailed),
+            }
         }
-        updated.push(key);
+    };
+    // Keep the existing batch contract: changes before the first missing UID are applied.
+    let count = keys
+        .iter()
+        .take_while(|key| present.contains(&key.uid))
+        .count();
+    let confirmed_candidates = &keys[..count];
+    if confirmed_candidates.is_empty() {
+        return BatchActionResult {
+            updated: vec![],
+            error: Some(MailError::MessageMissing),
+        };
     }
-    BatchActionResult {
-        updated,
-        error: None,
+    let uids = if count == keys.len() {
+        all_uids
+    } else {
+        action_uid_set(confirmed_candidates)
+    };
+    match timeout_at(
+        deadline,
+        change_selected_uids(session, &uids, action, destination),
+    )
+    .await
+    {
+        Ok(Ok(())) => BatchActionResult {
+            updated: confirmed_candidates.to_vec(),
+            error: (count < keys.len()).then_some(MailError::MessageMissing),
+        },
+        _ => BatchActionResult {
+            updated: vec![],
+            error: Some(MailError::ActionFailed),
+        },
     }
+}
+
+fn action_uid_set(keys: &[MessageKey]) -> String {
+    keys.iter()
+        .map(|key| key.uid.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 async fn action_destination<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(
@@ -710,23 +702,40 @@ async fn change_selected_message<T: AsyncRead + AsyncWrite + Unpin + Send + std:
     destination: Option<&str>,
 ) -> Result<(), MailError> {
     let uid = uid_number.to_string();
+    if !action_uids_present(session, &uid)
+        .await?
+        .contains(&uid_number)
     {
-        let mut matches = session
-            .uid_fetch(&uid, "(UID)")
-            .await
-            .map_err(|_| MailError::ActionFailed)?;
-        let mut found = false;
-        while let Some(entry) = matches
-            .try_next()
-            .await
-            .map_err(|_| MailError::ActionFailed)?
-        {
-            found |= entry.uid == Some(uid_number);
-        }
-        if !found {
-            return Err(MailError::MessageMissing);
-        }
+        return Err(MailError::MessageMissing);
     }
+    change_selected_uids(session, &uid, action, destination).await
+}
+
+async fn action_uids_present<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(
+    session: &mut Session<T>,
+    uid_set: &str,
+) -> Result<std::collections::HashSet<u32>, MailError> {
+    let mut matches = session
+        .uid_fetch(uid_set, "(UID)")
+        .await
+        .map_err(|_| MailError::ActionFailed)?;
+    let mut present = std::collections::HashSet::new();
+    while let Some(entry) = matches
+        .try_next()
+        .await
+        .map_err(|_| MailError::ActionFailed)?
+    {
+        present.extend(entry.uid);
+    }
+    Ok(present)
+}
+
+async fn change_selected_uids<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(
+    session: &mut Session<T>,
+    uid_set: &str,
+    action: MessageAction,
+    destination: Option<&str>,
+) -> Result<(), MailError> {
     let flags = match action {
         MessageAction::Read => "+FLAGS.SILENT (\\Seen)",
         MessageAction::Unread => "-FLAGS.SILENT (\\Seen)",
@@ -734,13 +743,13 @@ async fn change_selected_message<T: AsyncRead + AsyncWrite + Unpin + Send + std:
         MessageAction::Unstar => "-FLAGS.SILENT (\\Flagged)",
         MessageAction::Archive | MessageAction::Trash | MessageAction::Restore => {
             return session
-                .uid_mv(&uid, destination.ok_or(MailError::ActionUnavailable)?)
+                .uid_mv(uid_set, destination.ok_or(MailError::ActionUnavailable)?)
                 .await
                 .map_err(|_| MailError::ActionFailed);
         }
     };
     session
-        .run_command_and_check_ok(format!("UID STORE {uid} {flags}"))
+        .run_command_and_check_ok(format!("UID STORE {uid_set} {flags}"))
         .await
         .map_err(|_| MailError::ActionFailed)
 }
@@ -1367,7 +1376,6 @@ async fn fetch_message<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debu
                 reply: super::reply::details(bytes, email),
             },
             seen: fetch.flags().any(|flag| flag == Flag::Seen),
-            seen_error: None,
         });
     }
     result
@@ -1877,9 +1885,13 @@ mod tests {
                         "* 2 EXISTS\r\n* OK [UIDVALIDITY 20] stable UID namespace\r\n",
                     )
                     .await;
-                    exchange(&mut server, "UID FETCH 17 (UID)", "* 1 FETCH (UID 17)\r\n").await;
+                    exchange(
+                        &mut server,
+                        "UID FETCH 17,18,19 (UID)",
+                        "* 1 FETCH (UID 17)\r\n* 2 FETCH (UID 19)\r\n",
+                    )
+                    .await;
                     exchange(&mut server, "UID STORE 17 +FLAGS.SILENT (\\Seen)", "").await;
-                    exchange(&mut server, "UID FETCH 18 (UID)", "").await;
                     let mut line = String::new();
                     assert_eq!(server.read_line(&mut line).await.unwrap(), 0);
                 });
@@ -1913,7 +1925,97 @@ mod tests {
     }
 
     #[test]
-    fn opens_and_marks_only_the_requested_uid_read() {
+    fn moves_a_uid_batch_once_and_never_replays_an_unconfirmed_move() {
+        tauri::async_runtime::block_on(async {
+            timeout(Duration::from_secs(5), async {
+                let uids = [17, 19, 23, 25, 28, 31, 34, 39, 41, 44];
+                let keys = uids.map(|uid| MessageKey {
+                    uid_validity: 20,
+                    uid,
+                });
+                for confirmed in [true, false] {
+                    let (client, server) = duplex(4096);
+                    let fixture = tokio::spawn(async move {
+                        let mut server = BufReader::new(server);
+                        exchange(
+                            &mut server,
+                            r#"LOGIN "mail@example.test" "fixture-only""#,
+                            "",
+                        )
+                        .await;
+                        exchange(
+                            &mut server,
+                            r#"SELECT "INBOX""#,
+                            "* 10 EXISTS\r\n* OK [UIDVALIDITY 20] stable\r\n",
+                        )
+                        .await;
+                        let rows = uids
+                            .iter()
+                            .enumerate()
+                            .map(|(index, uid)| format!("* {} FETCH (UID {uid})\r\n", index + 1))
+                            .collect::<String>();
+                        exchange(
+                            &mut server,
+                            "UID FETCH 17,19,23,25,28,31,34,39,41,44 (UID)",
+                            &rows,
+                        )
+                        .await;
+                        let mut line = String::new();
+                        server.read_line(&mut line).await.unwrap();
+                        let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                        assert_eq!(
+                            command,
+                            r#"UID MOVE 17,19,23,25,28,31,34,39,41,44 "Folders/Deleted items""#
+                        );
+                        let response = if confirmed {
+                            format!(
+                                "{}{tag} OK completed\r\n",
+                                "* 1 EXPUNGE\r\n".repeat(uids.len())
+                            )
+                        } else {
+                            format!("* 1 EXPUNGE\r\n{tag} NO incomplete move\r\n")
+                        };
+                        server
+                            .get_mut()
+                            .write_all(response.as_bytes())
+                            .await
+                            .unwrap();
+                        line.clear();
+                        assert_eq!(server.read_line(&mut line).await.unwrap(), 0);
+                    });
+                    let mut session = Client::new(client)
+                        .login("mail@example.test", "fixture-only")
+                        .await
+                        .unwrap();
+                    select_action_folder(&mut session, "INBOX", 20)
+                        .await
+                        .unwrap();
+                    let result = change_selected_batch(
+                        &mut session,
+                        &keys,
+                        MessageAction::Trash,
+                        Some("Folders/Deleted items"),
+                        Instant::now() + REQUEST_TIMEOUT,
+                    )
+                    .await;
+                    if confirmed {
+                        assert_eq!(result.updated, keys);
+                        assert_eq!(result.error, None);
+                    } else {
+                        assert!(result.updated.is_empty());
+                        assert_eq!(result.error, Some(MailError::ActionFailed));
+                    }
+                    drop(session);
+                    fixture.await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn fetches_an_unread_body_without_waiting_for_flag_or_badge_commands() {
         tauri::async_runtime::block_on(async {
             timeout(Duration::from_secs(5), async {
                 let (client, server) = duplex(4096);
@@ -1934,22 +2036,14 @@ mod tests {
                         body.len()
                     );
                     exchange(&mut server, &format!("UID FETCH 17 {BODY_QUERY}"), &reply).await;
-                    exchange(&mut server, r#"SELECT "INBOX""#, selected).await;
-                    exchange(&mut server, "UID FETCH 17 (UID)", "* 1 FETCH (UID 17)\r\n").await;
-                    exchange(&mut server, "UID STORE 17 +FLAGS.SILENT (\\Seen)", "").await;
-                    exchange(&mut server, "UNSELECT", "").await;
-                    exchange(
-                        &mut server,
-                        r#"STATUS "INBOX" (UNSEEN)"#,
-                        "* STATUS INBOX (UNSEEN 78)\r\n",
-                    )
-                    .await;
+                    let mut line = String::new();
+                    assert_eq!(server.read_line(&mut line).await.unwrap(), 0);
                 });
                 let mut session = Client::new(client)
                     .login("mail@example.test", "fixture-only")
                     .await
                     .unwrap();
-                let (opened, marked_read) = open_in_session(
+                let opened = fetch_message(
                     &mut session,
                     "INBOX",
                     MessageKey {
@@ -1957,15 +2051,12 @@ mod tests {
                         uid: 17,
                     },
                     "mail@example.test",
-                    Instant::now() + REQUEST_TIMEOUT,
                 )
                 .await
                 .unwrap();
                 assert_eq!(opened.content.body.unwrap().trim(), "Example body.");
-                assert!(opened.seen);
-                assert_eq!(opened.seen_error, None);
-                assert!(marked_read);
-                assert_eq!(inbox_unread(&mut session, Some("INBOX")).await, Some(78));
+                assert!(!opened.seen);
+                drop(session);
                 fixture.await.unwrap();
             })
             .await

@@ -330,7 +330,7 @@ const fixtureHeader = { key: fixtureKey, sender: 'Sample sender', address: 'send
 
 function mockMailbox() {
   const invoke = vi.fn(async (command: string, args: {
-    folder?: string; accountId?: number; request?: MessageSearchRequest; event?: string; handler?: number;
+    folder?: string; accountId?: number; request?: MessageSearchRequest; searchId?: string; event?: string; handler?: number;
   }): Promise<unknown> => {
     switch (command) {
       case 'load_ui_preferences':
@@ -388,6 +388,31 @@ function mockMailEvents(invoke: ReturnType<typeof mockMailbox>) {
 }
 
 describe('connected mailbox', () => {
+  it.each([false, true])('shows the body before the read flag is confirmed and keeps it on failure (%s)', async (fails) => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    let finishMark: (() => void) | undefined;
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'read_connected_message') return { body: 'Body available now', seen: false };
+      if (command === 'update_connected_message') return new Promise<void>((resolve, reject) => {
+        finishMark = () => { if (fails) reject('timeout'); else resolve(); };
+      });
+      return fallback(command, args);
+    });
+    render(<App />);
+    const row = await screen.findByRole('button', { name: /Inbox message/ });
+    fireEvent.click(row);
+    expect(await screen.findByText('Body available now')).toBeTruthy();
+    expect(row.getAttribute('data-unread')).toBe('true');
+    expect(invoke).toHaveBeenCalledWith('update_connected_message', {
+      accountId: 1, folder: 'INBOX', key: fixtureKey, action: 'read', markOpened: true,
+    }, undefined);
+    await act(async () => finishMark?.());
+    expect(screen.getByText('Body available now')).toBeTruthy();
+    expect(row.getAttribute('data-unread')).toBe(String(fails));
+    expect(Boolean(screen.queryByText(/the server did not confirm marking it as read/i))).toBe(fails);
+  });
+
   it('retries a failed search when the active inbox reconnects with the same cached headers', async () => {
     const invoke = mockMailbox();
     const fallback = invoke.getMockImplementation()!;
@@ -520,7 +545,7 @@ describe('connected mailbox', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Earliest invoice/ }));
     expect(await screen.findByText('Inbox body')).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith('search_connected_messages', {
-      accountId: 1, folder: 'INBOX',
+      accountId: 1, folder: 'INBOX', searchId: expect.any(String),
       request: { query: 'invoice', unreadOnly: false, oldestFirst: false, cursor: first.key },
     }, undefined);
   });
@@ -536,6 +561,34 @@ describe('connected mailbox', () => {
     fireEvent.change(await screen.findByRole('searchbox'), { target: { value: 'sender@example.test' } });
     expect(await screen.findByText(/Server search is unavailable/)).toBeTruthy();
     expect(screen.getByRole('button', { name: /Inbox message/ })).toBeTruthy();
+  });
+
+  it('cancels an in-flight search when the query is cleared', async () => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    let started: ((id: string) => void) | undefined;
+    const running = new Promise<string>((resolve) => { started = resolve; });
+    let rejectSearch: ((reason: string) => void) | undefined;
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'search_connected_messages' && args.searchId) {
+        started?.(args.searchId);
+        return new Promise((_resolve, reject) => { rejectSearch = reject; });
+      }
+      if (command === 'cancel_connected_search') {
+        rejectSearch?.('searchCancelled');
+        return;
+      }
+      return fallback(command, args);
+    });
+    render(<App />);
+    const box = await screen.findByRole('searchbox');
+    fireEvent.change(box, { target: { value: 'invoice' } });
+    let id: string | undefined;
+    await act(async () => { id = await running; });
+    fireEvent.change(box, { target: { value: '' } });
+    expect(invoke).toHaveBeenCalledWith('cancel_connected_search', { searchId: id }, undefined);
+    expect(screen.getByRole('button', { name: /Inbox message/ })).toBeTruthy();
+    expect(screen.queryByText(/Server search is unavailable/)).toBeNull();
   });
 
   it('uses Gmail category filters for inbox search, unread filtering and pagination only', async () => {
@@ -569,7 +622,7 @@ describe('connected mailbox', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Load more results' }));
     await screen.findByRole('button', { name: /Earlier offer/ });
     expect(invoke).toHaveBeenCalledWith('search_connected_messages', {
-      accountId: 1, folder: 'INBOX', request: { category: 'promotions', query: '', oldestFirst: false, unreadOnly: false, cursor: promotion.key },
+      accountId: 1, folder: 'INBOX', searchId: expect.any(String), request: { category: 'promotions', query: '', oldestFirst: false, unreadOnly: false, cursor: promotion.key },
     }, undefined);
     fireEvent.click(categories.getByRole('button', { name: 'Unread' }));
     expect(categories.getByRole('button', { name: 'Unread', pressed: true })).toBeTruthy();
@@ -577,7 +630,7 @@ describe('connected mailbox', () => {
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'November' } });
     await screen.findByRole('button', { name: /November offers/ });
     expect(invoke).toHaveBeenCalledWith('search_connected_messages', {
-      accountId: 1, folder: 'INBOX', request: { category: 'promotions', query: 'November', oldestFirst: false, unreadOnly: true },
+      accountId: 1, folder: 'INBOX', searchId: expect.any(String), request: { category: 'promotions', query: 'November', oldestFirst: false, unreadOnly: true },
     }, undefined);
     fireEvent.click(categories.getByRole('button', { name: 'Forums' }));
     await screen.findByText(/Could not load this Gmail category/);

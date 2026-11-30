@@ -215,6 +215,49 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_an_inflight_read_frees_the_slot_and_discards_its_session() {
+        tauri::async_runtime::block_on(async {
+            timeout(Duration::from_secs(5), async {
+                let cache = SessionCache::default();
+                let mut fixtures = Vec::new();
+                let email = "first@example.test";
+                let (started, running) = tokio::sync::oneshot::channel();
+                {
+                    let read = cache.run(
+                        1,
+                        None,
+                        async || fixture(&mut fixtures, email, &[]).await,
+                        async |_| {
+                            started.send(()).unwrap();
+                            std::future::pending::<Result<(), MailError>>().await
+                        },
+                    );
+                    tokio::select! {
+                        _ = read => panic!("the read should still be in flight"),
+                        result = running => result.unwrap(),
+                    }
+                }
+                assert!(cache.slot.try_lock().unwrap().is_none());
+                let address = cache
+                    .run(
+                        1,
+                        None,
+                        async || fixture(&mut fixtures, email, &[]).await,
+                        async |connection| Ok(connection.email.clone()),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(address, email);
+                for fixture in fixtures {
+                    fixture.await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn reconnects_on_failed_probe_and_isolates_accounts() {
         tauri::async_runtime::block_on(async {
             timeout(Duration::from_secs(5), async {

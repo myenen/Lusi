@@ -867,11 +867,9 @@ mod tests {
         let opened = super::super::OpenedMessage {
             content: cached,
             seen: true,
-            seen_error: None,
         };
         let mut expected: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         expected["seen"] = true.into();
-        expected["seenError"] = serde_json::Value::Null;
         assert_eq!(serde_json::to_value(opened).unwrap(), expected);
         assert!(cached_message(&db, second, "INBOX", key).unwrap().is_none());
         assert!(cached_message(&db, first, "sent", key).unwrap().is_none());

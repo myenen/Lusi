@@ -24,6 +24,7 @@ fn main() -> tauri::Result<()> {
         .manage(mail::MailOperations::default())
         .manage(mail::GmailSession::default())
         .manage(mail::ImapSessions::default())
+        .manage(mail::SearchRequests::default())
         .manage(mail::AttachmentPreviews::default())
         .manage(mail::sync::InboxSync::default())
         .manage(mail::scheduled::ScheduledMail::default())
@@ -38,6 +39,7 @@ fn main() -> tauri::Result<()> {
                 log::warn!("Could not initialize Lusi's system tray: {error}");
             }
             tauri::async_runtime::spawn(mail::sync::run(app.handle().clone()));
+            tauri::async_runtime::spawn(mail::sync::coalesce_reconciliations(app.handle().clone()));
             tauri::async_runtime::spawn(mail::sync::watch_for_wake(app.handle().clone()));
             tauri::async_runtime::spawn(mail::scheduled::run(app.handle().clone()));
             Ok(())
@@ -59,6 +61,7 @@ fn main() -> tauri::Result<()> {
             mail::read_connected_folder,
             mail::read_older_connected_messages,
             mail::search_connected_messages,
+            mail::cancel_connected_search,
             mail::read_connected_message,
             mail::conversation::read_conversation,
             mail::correspondents::suggest_recipients,

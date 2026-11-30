@@ -1,10 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { searchConnectedMessages, type GmailCategory, type ImapHeader, type MessageSearchPage } from '../accounts/imap-api';
+import { cancelConnectedSearch, searchConnectedMessages, type GmailCategory, type ImapHeader, type MessageSearchPage } from '../accounts/imap-api';
 
 type SearchResult = Partial<MessageSearchPage> & {
   loadingMore?: boolean;
   error?: unknown;
 };
+
+function beginRequest() {
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const patches: ((headers: ImapHeader[]) => ImapHeader[])[] = [];
+  return { id, patches };
+}
 
 export function useMessageSearch(
   accountId: number, folder: string, query: string, unreadOnly: boolean, oldestFirst: boolean, category?: GmailCategory,
@@ -15,7 +21,7 @@ export function useMessageSearch(
   type SearchRun = {
     scope: typeof scope;
     result: SearchResult;
-    request?: ((headers: ImapHeader[]) => ImapHeader[])[];
+    request?: ReturnType<typeof beginRequest>;
   };
   const current = useRef<SearchRun | undefined>(undefined);
   const [state, setState] = useState<{ scope: typeof scope; result: SearchResult }>();
@@ -30,11 +36,11 @@ export function useMessageSearch(
     const run: SearchRun = { scope, result: {} };
     current.current = run;
     const timer = window.setTimeout(async () => {
-      run.request = [];
+      const request = run.request = beginRequest();
       try {
-        const page = await searchConnectedMessages(accountId, folder, criteria);
+        const page = await searchConnectedMessages(accountId, folder, criteria, request.id);
         if (current.current !== run) return;
-        const headers = run.request.reduce((rows, patch) => patch(rows), page.headers);
+        const headers = request.patches.reduce((rows, patch) => patch(rows), page.headers);
         run.result = { ...page, headers };
       } catch (error) {
         run.result = { error: error ?? 'unknown' };
@@ -46,6 +52,7 @@ export function useMessageSearch(
     return () => {
       window.clearTimeout(timer);
       current.current = undefined;
+      if (run.request) void cancelConnectedSearch(run.request.id).catch(() => {});
     };
   }, [scope, accountId, folder, criteria, active]);
 
@@ -53,13 +60,13 @@ export function useMessageSearch(
     const run = current.current;
     const cursor = currentResult?.nextCursor;
     if (run?.scope !== scope || !cursor || run.request) return;
-    run.request = [];
+    const request = run.request = beginRequest();
     run.result = { ...run.result, loadingMore: true, error: undefined };
     setState({ scope, result: run.result });
     try {
-      const page = await searchConnectedMessages(accountId, folder, { ...criteria, cursor });
+      const page = await searchConnectedMessages(accountId, folder, { ...criteria, cursor }, request.id);
       if (current.current !== run) return;
-      const newHeaders = run.request.reduce((rows, patch) => patch(rows), page.headers);
+      const newHeaders = request.patches.reduce((rows, patch) => patch(rows), page.headers);
       run.result = { headers: [...(run.result.headers ?? []), ...newHeaders], nextCursor: page.nextCursor };
     } catch (error) {
       run.result = { ...run.result, loadingMore: false, error: error ?? 'unknown' };
@@ -72,7 +79,7 @@ export function useMessageSearch(
   function patch(source: string, update: (rows: ImapHeader[]) => ImapHeader[]) {
     const run = current.current;
     if (run?.scope.folder !== source) return;
-    run.request?.push(update);
+    run.request?.patches.push(update);
     if (!run.result.headers) return;
     run.result = { ...run.result, headers: update(run.result.headers) };
     setState({ scope: run.scope, result: run.result });

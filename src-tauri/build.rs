@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "read_connected_folder",
         "read_older_connected_messages",
         "search_connected_messages",
+        "cancel_connected_search",
         "read_connected_message",
         "read_conversation",
         "suggest_recipients",

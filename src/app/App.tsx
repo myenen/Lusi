@@ -314,8 +314,8 @@ function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncO
     accountId={accountId} folder={folder} messageKey={selectedHeader.key} unread={selectedHeader.unread}
     themeId={themeId} colorScheme={colorScheme}
     onOpened={(message) => {
-      setOpened({ id: messageId, message });
-      if (message.attachments?.length && !selectedHeader.hasAttachments) {
+      setOpened(message ? { id: messageId, message } : undefined);
+      if (message?.attachments?.length && !selectedHeader.hasAttachments) {
         patchHeaders(folder, (current) => current.map((header) => connectedMessageId(header.key) === selected?.id
           ? { ...header, hasAttachments: true } : header));
       }
@@ -554,7 +554,20 @@ function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncO
       } else {
         const result = await updateConnectedMessages(accountId, folder, keys, action);
         updated = result.updated;
-        if (result.error) setActionError({ folder, source, error: result.error });
+        if (result.error) {
+          setActionError({ folder, source, error: result.error });
+          if (result.error === 'actionFailed' || result.error === 'timeout') {
+            // A timed-out MOVE may have changed the source folder. Reconcile without replaying it.
+            if (!isInbox) {
+              void readConnectedFolder(accountId, folder).then((headers) => {
+                older.reset(folder);
+                setFolderResult((current) => current?.folder === folder
+                  ? { folder, headers, before: headers.at(-1)?.key } : current);
+              }).catch(() => {});
+            }
+            if (serverFiltered) search.retry();
+          }
+        }
       }
       if (!updated.length) return;
       applyHeaderActions(folder, updated, action);

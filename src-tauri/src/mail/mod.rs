@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 pub(crate) use attachments::AttachmentPreviews;
 pub use gmail::GmailSession;
 pub(crate) use imap_session::ImapSessions;
+pub(crate) use search::SearchRequests;
 use search::{SearchPage, SearchRequest};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -47,6 +48,7 @@ pub enum MailError {
     AlreadyConnected,
     NoAccount,
     AccountRemovalBusy,
+    SearchCancelled,
     Storage,
     Credentials,
     LegacyCredentials,
@@ -143,7 +145,6 @@ pub struct OpenedMessage {
     #[serde(flatten)]
     content: MessageContent,
     seen: bool,
-    seen_error: Option<MailError>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +371,7 @@ pub async fn switch_connected_account(
     account_id: AccountId,
 ) -> Result<Inbox, MailError> {
     let inbox = database(&app, move |db, _| storage::select_account(db, account_id)).await?;
+    app.state::<sync::InboxSync>().invalidate_snapshot();
     app.state::<ImapSessions>().clear();
     update_unread_badge(&app, None).await;
     app.state::<sync::InboxSync>().request_refresh();
@@ -408,6 +410,7 @@ pub async fn remove_connected_account(
             })
         }))
         .await?;
+    app.state::<sync::InboxSync>().invalidate_snapshot();
     app.state::<AttachmentPreviews>()
         .cleanup_account(account_id);
     app.state::<ImapSessions>().clear();
@@ -493,6 +496,7 @@ pub async fn connect_gmail_account(
         .state::<GmailSession>()
         .save_authorized(email, authorized.access, save)
         .await?;
+    app.state::<sync::InboxSync>().invalidate_snapshot();
     app.state::<ImapSessions>().clear();
     update_unread_badge(&app, unread.map(|count| (inbox.account_id, count))).await;
     app.state::<sync::InboxSync>().request_refresh();
@@ -587,26 +591,41 @@ pub async fn read_older_connected_messages(
 #[tauri::command]
 pub async fn search_connected_messages(
     app: AppHandle,
+    searches: State<'_, SearchRequests>,
     account_id: AccountId,
     folder: String,
     mut request: SearchRequest,
+    search_id: String,
 ) -> Result<SearchPage, MailError> {
     validate_folder(&folder)?;
     request.validate()?;
     if request.category.is_some() && !folder.eq_ignore_ascii_case("INBOX") {
         return Err(MailError::InvalidSettings);
     }
-    let page = foreground_imap(&app, account_id, None, async |connection| {
+    let mut ticket = searches.start(search_id)?;
+    let search = foreground_imap(&app, account_id, None, async |connection| {
         if request.category.is_some()
             && !address_domain(&connection.email).is_ok_and(discovery::is_gmail_domain)
         {
             return Err(MailError::InvalidSettings);
         }
         imap::search_messages(connection, &folder, &request).await
-    })
-    .await?;
+    });
+    let page = tokio::select! {
+        biased;
+        _ = &mut ticket.cancelled => return Err(MailError::SearchCancelled),
+        result = search => result?,
+    };
     correspondents::remember_fetched(&app, account_id, &page.headers).await;
     Ok(page)
+}
+
+#[tauri::command]
+pub fn cancel_connected_search(
+    searches: State<'_, SearchRequests>,
+    search_id: String,
+) -> Result<(), MailError> {
+    searches.cancel(search_id)
 }
 
 fn validate_folder(folder: &str) -> Result<(), MailError> {
@@ -670,75 +689,63 @@ pub async fn read_connected_message(
     if key.uid == 0 || key.uid_validity == 0 {
         return Err(MailError::MessageMissing);
     }
-    let _operation = operations.mailbox.lock().await;
-    let is_inbox = folder.eq_ignore_ascii_case("INBOX");
-    let cache_folder = folder.clone();
-    let cached = database(&app, move |db, _| {
-        storage::cached_message(db, account_id, &cache_folder, key)
+    if let Some(message) = cached_opened_message(&app, account_id, &folder, key, unread).await {
+        return Ok(message);
+    }
+    let _operation = match operations.mailbox.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            let guard = operations.mailbox.lock().await;
+            // A concurrent open may have populated the cache while this command waited.
+            if let Some(message) =
+                cached_opened_message(&app, account_id, &folder, key, unread).await
+            {
+                return Ok(message);
+            }
+            guard
+        }
+    };
+    let message = foreground_imap(&app, account_id, None, async |connection| {
+        imap::message(connection, &folder, key).await
+    })
+    .await?;
+    if let Ok(payload) = serde_json::to_vec(&message.content) {
+        let seen = message.seen;
+        let has_attachments = !message.content.attachments.is_empty();
+        let saved = database(&app, move |db, _| {
+            storage::save_message(db, account_id, &folder, key, &payload)?;
+            if folder.eq_ignore_ascii_case("INBOX") && (seen || has_attachments) {
+                storage::record_opened_message(db, account_id, key, seen, has_attachments)?;
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .await;
+        if matches!(saved, Ok(true)) {
+            app.state::<sync::InboxSync>().invalidate_snapshot();
+        }
+    }
+    Ok(message)
+}
+
+async fn cached_opened_message(
+    app: &AppHandle,
+    account_id: AccountId,
+    folder: &str,
+    key: MessageKey,
+    unread: bool,
+) -> Option<OpenedMessage> {
+    let folder = folder.to_owned();
+    database(app, move |db, _| {
+        storage::cached_message(db, account_id, &folder, key)
     })
     .await
     .ok()
-    .flatten();
-    let (message, unread_count) = if let Some(content) = cached {
-        let mut opened = OpenedMessage {
-            content,
-            seen: !unread,
-            seen_error: None,
-        };
-        if unread {
-            let deadline = Instant::now() + Duration::from_secs(4);
-            let result = foreground_imap(&app, account_id, Some(deadline), async |connection| {
-                imap::apply_action(
-                    connection,
-                    &folder,
-                    key,
-                    MessageAction::Read,
-                    Some(deadline),
-                )
-                .await
-            })
-            .await;
-            match result {
-                Ok(()) => {
-                    opened.seen = true;
-                    app.state::<sync::InboxSync>().request_refresh();
-                }
-                Err(error @ (MailError::MailboxChanged | MailError::MessageMissing)) => {
-                    let _ = database(&app, move |db, _| {
-                        storage::remove_cached_message(db, account_id, &folder, key)
-                    })
-                    .await;
-                    return Err(error);
-                }
-                Err(error) => opened.seen_error = Some(error),
-            }
-        }
-        (opened, None)
-    } else {
-        let (opened, unread_count) = foreground_imap(&app, account_id, None, async |connection| {
-            imap::message(connection, &folder, key).await
-        })
-        .await?;
-        if let Ok(payload) = serde_json::to_vec(&opened.content) {
-            let _ = database(&app, move |db, _| {
-                storage::save_message(db, account_id, &folder, key, &payload)
-            })
-            .await;
-        }
-        (opened, unread_count)
-    };
-    if is_inbox && (message.seen || !message.content.attachments.is_empty()) {
-        let seen = message.seen;
-        let has_attachments = !message.content.attachments.is_empty();
-        let _ = database(&app, move |db, _| {
-            storage::record_opened_message(db, account_id, key, seen, has_attachments)
-        })
-        .await;
-    }
-    if let Some(count) = unread_count {
-        update_unread_badge(&app, Some((account_id, count))).await;
-    }
-    Ok(message)
+    .flatten()
+    .map(|content| OpenedMessage {
+        content,
+        seen: !unread,
+    })
 }
 
 #[tauri::command]
@@ -866,17 +873,31 @@ pub async fn update_connected_message(
     folder: String,
     key: MessageKey,
     action: MessageAction,
+    mark_opened: Option<bool>,
 ) -> Result<(), MailError> {
     validate_folder(&folder)?;
     if key.uid == 0 || key.uid_validity == 0 {
         return Err(MailError::MessageMissing);
     }
     let _operation = operations.mailbox.lock().await;
-    foreground_imap(&app, account_id, None, async |connection| {
-        imap::apply_action(connection, &folder, key, action, None).await
+    let automatic = mark_opened.unwrap_or(false) && matches!(action, MessageAction::Read);
+    let deadline = automatic.then(|| Instant::now() + Duration::from_secs(4));
+    let result = foreground_imap(&app, account_id, deadline, async |connection| {
+        imap::apply_action(connection, &folder, key, action, deadline).await
     })
-    .await
-    .inspect_err(|error| reconcile_uncertain_action(&app, error))?;
+    .await;
+    let worker = app.state::<sync::InboxSync>();
+    worker.invalidate_snapshot();
+    if let Err(error) = result {
+        reconcile_uncertain_action(&app, &error);
+        if automatic && matches!(error, MailError::MailboxChanged | MailError::MessageMissing) {
+            let _ = database(&app, move |db, _| {
+                storage::remove_cached_message(db, account_id, &folder, key)
+            })
+            .await;
+        }
+        return Err(error);
+    }
     // The server already accepted the action. A cache error must not prompt a retry.
     let _ = database(&app, move |db, _| {
         let transaction = db.transaction().map_err(|_| MailError::Storage)?;
@@ -885,7 +906,7 @@ pub async fn update_connected_message(
     })
     .await;
     if action.affects_unread_count() {
-        app.state::<sync::InboxSync>().request_refresh();
+        worker.request_reconciliation();
     }
     Ok(())
 }
@@ -914,8 +935,10 @@ pub async fn update_connected_messages(
     let result = foreground_imap(&app, account_id, None, async |connection| {
         imap::apply_batch(connection, &folder, &keys, action).await
     })
-    .await
-    .inspect_err(|error| reconcile_uncertain_action(&app, error))?;
+    .await;
+    let worker = app.state::<sync::InboxSync>();
+    worker.invalidate_snapshot();
+    let result = result.inspect_err(|error| reconcile_uncertain_action(&app, error))?;
     if let Some(error) = &result.error {
         reconcile_uncertain_action(&app, error);
     }
@@ -932,7 +955,7 @@ pub async fn update_connected_messages(
         .await;
     }
     if !result.updated.is_empty() && action.affects_unread_count() {
-        app.state::<sync::InboxSync>().request_refresh();
+        worker.request_reconciliation();
     }
     Ok(result)
 }

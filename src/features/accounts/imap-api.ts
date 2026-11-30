@@ -78,7 +78,6 @@ export interface OpenedMessage {
   html?: { content: string } | null;
   summary: MessageSummary | null;
   seen: boolean;
-  seenError: string | null;
   reply?: { to: string[]; cc: string[]; thread: ReplyThread | null } | null;
 }
 
@@ -167,10 +166,14 @@ export const listConnectedFolders = (accountId: number) => invoke<MailFolder[]>(
 export const readConnectedFolder = (accountId: number, folder: string) => invoke<ImapHeader[]>('read_connected_folder', { accountId, folder });
 export const readOlderConnectedMessages = (accountId: number, folder: string, before: MessageKey) =>
   invoke<OlderMessages>('read_older_connected_messages', { accountId, folder, before });
-export const searchConnectedMessages = (accountId: number, folder: string, request: MessageSearchRequest) =>
-  invoke<MessageSearchPage>('search_connected_messages', { accountId, folder, request });
+export const searchConnectedMessages = (accountId: number, folder: string, request: MessageSearchRequest, searchId: string) =>
+  invoke<MessageSearchPage>('search_connected_messages', { accountId, folder, request, searchId });
+export const cancelConnectedSearch = (searchId: string) =>
+  invoke<void>('cancel_connected_search', { searchId });
 export const readConnectedMessage = (accountId: number, folder: string, key: MessageKey, unread: boolean) =>
   invoke<OpenedMessage>('read_connected_message', { accountId, folder, key, unread });
+export const markOpenedMessageSeen = (accountId: number, folder: string, key: MessageKey) =>
+  invoke<void>('update_connected_message', { accountId, folder, key, action: 'read', markOpened: true });
 export interface ConversationEntry {
   folder: MailFolder;
   header: ImapHeader;
