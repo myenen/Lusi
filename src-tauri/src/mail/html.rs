@@ -5,14 +5,14 @@ use mail_parser::{MessageParser, MessageRef, PartKind};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
-const MAX_EMBEDDED_BYTES: usize = 512 * 1024;
+pub(super) const MAX_EMBEDDED_BYTES: usize = 512 * 1024;
 const MAX_EMBEDDED_MARKUP: usize = 1024 * 1024;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct HtmlBody {
     content: String,
 }
@@ -213,6 +213,46 @@ fn is_raster(subtype: &str, data: &[u8]) -> bool {
 }
 
 fn sanitize(html: &str, images: HashMap<String, String>) -> String {
+    sanitize_with_references(html, images, None)
+}
+
+pub(super) fn inline_references(html: &str) -> HashSet<String> {
+    let references = Arc::new(Mutex::new(HashSet::new()));
+    sanitize_with_references(html, HashMap::new(), Some(references.clone()));
+    references
+        .lock()
+        .map(|mut found| std::mem::take(&mut *found))
+        .unwrap_or_default()
+}
+
+pub(super) fn selected_body(
+    text: Option<String>,
+    html: Option<String>,
+    images: HashMap<String, String>,
+) -> (Option<String>, Option<HtmlBody>) {
+    let html = html
+        .map(|content| HtmlBody {
+            content: sanitize(&content, images),
+        })
+        .filter(|html| !html.content.trim().is_empty());
+    let text = text.filter(|text| !text.trim().is_empty()).or_else(|| {
+        html.as_ref()
+            .map(|html| mail_parser::decoders::html::html_to_text(&html.content))
+            .filter(|text| !text.trim().is_empty())
+    });
+    (text, html)
+}
+
+pub(super) fn inline_data(subtype: &str, bytes: &[u8]) -> Option<String> {
+    is_raster(subtype, bytes)
+        .then(|| format!("data:image/{subtype};base64,{}", STANDARD.encode(bytes)))
+}
+
+fn sanitize_with_references(
+    html: &str,
+    images: HashMap<String, String>,
+    references: Option<Arc<Mutex<HashSet<String>>>>,
+) -> String {
     let embedded_budget = Mutex::new(MAX_EMBEDDED_MARKUP);
     Builder::default()
         .tags(
@@ -353,6 +393,12 @@ fn sanitize(html: &str, images: HashMap<String, String>) -> String {
             let url = Url::parse(value).ok()?;
             match url.scheme() {
                 "cid" => {
+                    if let Some(references) = &references {
+                        if url.path().len() <= 512 {
+                            references.lock().ok()?.insert(url.path().to_owned());
+                        }
+                        return None;
+                    }
                     let data = images.get(url.path())?;
                     let mut remaining = embedded_budget.lock().ok()?;
                     *remaining = remaining.checked_sub(data.len())?;

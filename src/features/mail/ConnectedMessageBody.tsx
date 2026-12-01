@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useState } from 'react';
 import { useLabels } from '../../app/i18n';
-import { imapErrorMessage, markOpenedMessageSeen, readConnectedMessage, type MessageKey, type OpenedMessage } from '../accounts/imap-api';
+import { imapErrorMessage, markOpenedMessageSeen, readConnectedMessage, type MessageKey, type MessageSummary as Summary, type OpenedMessage } from '../accounts/imap-api';
 import { MessageBody } from './MessageBody';
 import { MessageSummary } from './MessageSummary';
 import { MessageAttachments } from './MessageAttachments';
@@ -18,14 +18,16 @@ export function ConnectedMessageBody({ accountId, folder, messageKey: { uidValid
   const labels = useLabels();
   const [reading, setReading] = useState<OpenedMessage | { error: unknown }>();
   const [seenFailed, setSeenFailed] = useState(false);
+  const [summary, setSummary] = useState<Summary | null>(null);
   const markSeen = useEffectEvent(onSeen);
   const recordOpened = useEffectEvent(onOpened);
-  const loadMessage = useEffectEvent((key: MessageKey) => readConnectedMessage(accountId, folder, key, unread));
+  const loadMessage = useEffectEvent((key: MessageKey, onSummary: (value: Summary | null) => void) =>
+    readConnectedMessage(accountId, folder, key, unread, onSummary));
 
   useEffect(() => {
     let active = true;
     const key = { uidValidity, uid };
-    loadMessage(key).then(
+    loadMessage(key, (value) => { if (active) setSummary(value); }).then(
       (message) => {
         if (!active) return;
         setReading(message);
@@ -54,9 +56,10 @@ export function ConnectedMessageBody({ accountId, folder, messageKey: { uidValid
 
   if (!reading) return <p role="status">{labels.connectedInbox.reading}</p>;
   if ('error' in reading) return <p role="alert" className="account-setup-error">{imapErrorMessage(reading.error, labels.imapErrors)}</p>;
+  const visibleSummary = summary ?? reading.summary;
   return <>
     {seenFailed && <p role="status" className="account-setup-error">{labels.connectedInbox.seenFailed}</p>}
-    {reading.summary?.points?.length ? <MessageSummary summary={reading.summary} /> : null}
+    {visibleSummary?.points?.length ? <MessageSummary summary={visibleSummary} /> : null}
     {reading.attachments?.length ? <MessageAttachments attachments={reading.attachments} accountId={accountId}
       folder={folder} messageKey={{ uidValidity, uid }} /> : null}
     {reading.bodyTruncated && <p className="mailbox-status" role="status">{labels.bodyTruncated}</p>}

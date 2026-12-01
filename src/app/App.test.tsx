@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { updateConnectedMessages, type MessageKey, type MessageSearchRequest, type ScheduledItem } from '../features/accounts/imap-api';
+import { updateConnectedMessages, type MessageKey, type MessageSummary, type MessageSearchRequest, type ScheduledItem } from '../features/accounts/imap-api';
 import { App } from './App';
 
 const dialogPrototype = HTMLDialogElement.prototype;
@@ -54,7 +54,7 @@ describe('account setup', () => {
       }
     });
     vi.stubGlobal('isTauri', true);
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 1 });
     render(<App />);
     await screen.findByRole('heading', { name: 'Inbox' });
 
@@ -150,7 +150,7 @@ describe('account setup', () => {
       }
     });
     vi.stubGlobal('isTauri', true);
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 1 });
     const first = render(<App />);
     fireEvent.change(await screen.findByLabelText('Email address'), { target: { value: inbox.email } });
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -172,7 +172,7 @@ describe('account setup', () => {
     expect(sidebar.getByText(inbox.email)).toBeTruthy();
     expect(sidebar.getByRole<HTMLButtonElement>('button', { name: 'Compose' }).disabled).toBe(true);
     expect(list.getByRole('button', { name: 'Select messages' })).toBeTruthy();
-    expect(invoke).not.toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key, unread: true }, undefined);
+    expect(invoke).not.toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key, unread: true, onSummary: expect.anything() }, undefined);
     fireEvent.change(list.getByRole('searchbox'), { target: { value: 'unrelated' } });
     expect(list.queryByRole('button', { name: /Real inbox example/ })).toBeNull();
     fireEvent.change(list.getByRole('searchbox'), { target: { value: 'sample sender' } });
@@ -181,7 +181,7 @@ describe('account setup', () => {
     expect(await screen.findByText(/Hello\./)).toBeTruthy();
     expect(screen.queryByRole('img')).toBeNull();
     expect(reader.getByRole<HTMLButtonElement>('button', { name: 'Archive message' }).disabled).toBe(true);
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key, unread: true }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key, unread: true, onSummary: expect.anything() }, undefined);
     fireEvent.keyDown(window, { key: 'n', metaKey: true });
     expect(screen.queryByRole('dialog')).toBeNull();
     const settings = within(openSettings());
@@ -218,7 +218,7 @@ describe('account setup', () => {
       }
     });
     vi.stubGlobal('isTauri', true);
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 1 });
     render(<App />);
     fireEvent.change(await screen.findByLabelText('Email address'), { target: { value: email } });
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -259,7 +259,7 @@ describe('account setup', () => {
       }
     });
     vi.stubGlobal('isTauri', true);
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 1 });
     render(<App />);
     fireEvent.change(await screen.findByLabelText('Email address'), { target: { value: 'mail@example.test' } });
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -299,7 +299,7 @@ describe('account setup', () => {
       }
     });
     vi.stubGlobal('isTauri', true);
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 1 });
     render(<App />);
     fireEvent.change(await screen.findByLabelText('Email address'), { target: { value: 'mail@example.test' } });
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -330,7 +330,7 @@ const fixtureHeader = { key: fixtureKey, sender: 'Sample sender', address: 'send
 
 function mockMailbox() {
   const invoke = vi.fn(async (command: string, args: {
-    folder?: string; accountId?: number; request?: MessageSearchRequest; searchId?: string; event?: string; handler?: number;
+    folder?: string; accountId?: number; onSummary?: { onmessage: (summary: MessageSummary) => void }; request?: MessageSearchRequest; searchId?: string; event?: string; handler?: number;
   }): Promise<unknown> => {
     switch (command) {
       case 'load_ui_preferences':
@@ -360,7 +360,7 @@ function mockMailbox() {
     }
   });
   vi.stubGlobal('isTauri', true);
-  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 1 });
   return invoke;
 }
 
@@ -388,6 +388,26 @@ function mockMailEvents(invoke: ReturnType<typeof mockMailbox>) {
 }
 
 describe('connected mailbox', () => {
+  it('shows the initial body while the summary is still pending', async () => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    let sendSummary: ((summary: MessageSummary) => void) | undefined;
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'read_connected_message') {
+        sendSummary = args.onSummary?.onmessage;
+        return { body: 'Body available before the summary', seen: true, summary: null };
+      }
+      return fallback(command, args);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /Inbox message/ }));
+    expect(await screen.findByText('Body available before the summary')).toBeTruthy();
+    expect(screen.queryByText('Lusi Smart Summary')).toBeNull();
+    act(() => sendSummary?.({ points: [{ kind: 'action', text: 'Send the updated plan.' }] }));
+    expect(screen.getByText('Send the updated plan.')).toBeTruthy();
+    expect(screen.getByText('Body available before the summary')).toBeTruthy();
+  });
+
   it.each([false, true])('shows the body before the read flag is confirmed and keeps it on failure (%s)', async (fails) => {
     const invoke = mockMailbox();
     const fallback = invoke.getMockImplementation()!;
@@ -648,7 +668,7 @@ describe('connected mailbox', () => {
       if (args.keys.length === 1) throw 'network';
       return { updated: args.keys, error: null };
     });
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 1 });
     expect(await updateConnectedMessages(1, 'INBOX', keys, 'read')).toEqual({ updated: keys.slice(0, 50), error: 'network' });
     expect(invoke.mock.calls.map(([, args]) => args.keys.length)).toEqual([50, 1]);
   });
@@ -672,7 +692,7 @@ describe('connected mailbox', () => {
     fireEvent.click(retry);
     fireEvent.click(await screen.findByRole('button', { name: /Older message/ }));
     expect(invoke).toHaveBeenCalledWith('read_older_connected_messages', { accountId: 1, folder: 'INBOX', before: fixtureKey }, undefined);
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key: older.key, unread: true }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key: older.key, unread: true, onSummary: expect.anything() }, undefined);
     expect(screen.queryByRole('button', { name: 'Load older messages' })).toBeNull();
     await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Refresh messages' })));
     expect(screen.queryByText('Older message')).toBeNull();
@@ -942,7 +962,7 @@ describe('connected mailbox', () => {
     expect(await screen.findByText('Message archived.')).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith('update_connected_message', { accountId: 1, folder: 'INBOX', key: second.key, action: 'read' }, undefined);
     expect(invoke).toHaveBeenCalledWith('update_connected_message', { accountId: 1, folder: 'INBOX', key: second.key, action: 'archive' }, undefined);
-    expect(invoke).not.toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key: second.key, unread: true }, undefined);
+    expect(invoke).not.toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key: second.key, unread: true, onSummary: expect.anything() }, undefined);
     expect(reader.getByRole('heading', { name: 'Inbox message' })).toBeTruthy();
   });
 
@@ -1034,7 +1054,7 @@ describe('connected mailbox', () => {
     fireEvent.click(modal.getByRole('button', { name: 'Continue' }));
     fireEvent.click(await modal.findByRole('button', { name: 'Sign in with Google' }));
     fireEvent.click(await screen.findByRole('button', { name: /Second inbox message/ }));
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 2, folder: 'INBOX', key: fixtureKey, unread: true }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 2, folder: 'INBOX', key: fixtureKey, unread: true, onSummary: expect.anything() }, undefined);
     expect(screen.queryByRole('dialog', { name: 'Add account' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Compose' }));
@@ -1281,17 +1301,18 @@ describe('connected mailbox', () => {
     expect(await screen.findByText('Message moved to Trash.')).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith('update_connected_message', { accountId: 1, folder: 'INBOX', key: fixtureKey, action: 'trash' }, undefined);
   });
-  it.each(['saved', 'unavailable'] as const)('refreshes Sent after SMTP accepts a message and reports the copy status (%s)', async (copy) => {
+  it.each(['saved', 'failed', 'unavailable', 'providerManaged'] as const)('separates SMTP acceptance from the Sent copy (%s)', async (copy) => {
     const invoke = mockMailbox();
+    const receive = mockMailEvents(invoke);
     const fallback = invoke.getMockImplementation()!;
-    let submitted = false;
+    let copied = false;
     invoke.mockImplementation(async (command, args) => {
       if (command === 'send_connected_message') {
-        submitted = true;
-        return copy;
+        copied = copy === 'providerManaged';
+        return copy === 'unavailable' || copy === 'providerManaged' ? copy : 'pending';
       }
       if (command === 'read_connected_folder' && args.folder === 'INBOX.Outgoing') {
-        return submitted && copy === 'saved' ? [{ ...fixtureHeader, subject: 'Newly sent message' }] : [];
+        return copied ? [{ ...fixtureHeader, subject: 'Newly sent message' }] : [];
       }
       return fallback(command, args);
     });
@@ -1302,12 +1323,20 @@ describe('connected mailbox', () => {
     expect(container.querySelector('.composer-backdrop')).toBeTruthy();
     fireEvent.change(composer.getByLabelText('To'), { target: { value: 'recipient@example.test' } });
     fireEvent.click(composer.getByRole('button', { name: 'Send' }));
-    expect(await screen.findByText(copy === 'saved'
-      ? 'Message accepted by the outgoing server.'
-      : 'Message sent. The server copy in Sent could not be confirmed.')).toBeTruthy();
+    const warning = 'Message sent. The server copy in Sent could not be confirmed.';
+    expect(await screen.findByText(copy === 'unavailable' ? warning : 'Message accepted by the outgoing server.')).toBeTruthy();
     expect(screen.queryByRole('dialog', { name: 'New message' })).toBeNull();
     expect(container.querySelector('.composer-backdrop')).toBeNull();
-    if (copy === 'saved') expect(await screen.findByRole('button', { name: /Newly sent message/ })).toBeTruthy();
+    if (copy === 'saved' || copy === 'failed') {
+      expect(screen.queryByRole('button', { name: /Newly sent message/ })).toBeNull();
+      copied = copy === 'saved';
+      await act(async () => receive('mail:sent-copy-finished', { accountId: 2, saved: copied }));
+      expect(screen.queryByRole('button', { name: /Newly sent message/ })).toBeNull();
+      expect(screen.queryByText(warning)).toBeNull();
+      await act(async () => receive('mail:sent-copy-finished', { accountId: 1, saved: copied }));
+    }
+    if (copied) expect(await screen.findByRole('button', { name: /Newly sent message/ })).toBeTruthy();
+    if (copy === 'failed') expect(await screen.findByText(warning)).toBeTruthy();
     expect(invoke.mock.calls.filter(([command]) => command === 'send_connected_message')).toHaveLength(1);
   });
 
@@ -1334,7 +1363,7 @@ describe('connected mailbox', () => {
     earlier.open = true;
     fireEvent(earlier, new Event('toggle'));
     await within(earlier).findByText('Sent body');
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX.Outgoing', key: sentKey, unread: false }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX.Outgoing', key: sentKey, unread: false, onSummary: expect.anything() }, undefined);
     fireEvent.click(within(earlier).getByRole('button', { name: 'Reply' }));
     const composer = within(screen.getByRole('dialog', { name: 'Reply' }));
     expect(composer.getByLabelText<HTMLInputElement>('Subject').value).toBe('Re: Earlier reply');
@@ -1534,7 +1563,7 @@ describe('connected mailbox', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Sent message/ }));
     expect(await screen.findByText('Sent body')).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith('read_connected_folder', { accountId: 1, folder: 'INBOX.Outgoing' }, undefined);
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX.Outgoing', key: fixtureKey, unread: true }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX.Outgoing', key: fixtureKey, unread: true, onSummary: expect.anything() }, undefined);
     expect(screen.queryByText('Inbox body')).toBeNull();
     fireEvent.click(nav.getByRole('button', { name: /^Inbox/ }));
     expect(screen.getByRole('button', { name: /Inbox message/ })).toBeTruthy();

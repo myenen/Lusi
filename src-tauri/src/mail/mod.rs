@@ -8,9 +8,11 @@ mod html;
 mod imap;
 mod imap_session;
 pub(crate) mod notifications;
+mod reader_parts;
 mod reply;
 pub(crate) mod scheduled;
 mod search;
+pub(crate) mod sent_copies;
 mod setup_diagnostics;
 mod smtp;
 mod storage;
@@ -21,10 +23,13 @@ use crate::unread_badge::UnreadBadge;
 use serde::{Deserialize, Serialize};
 use smtp::{OutgoingMessage, SmtpSettings};
 use std::{
+    collections::HashMap,
+    hash::Hash,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex, Weak},
     time::Duration,
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
 use tokio::{sync::Mutex, time::Instant};
 use zeroize::Zeroizing;
 
@@ -147,7 +152,7 @@ pub struct OpenedMessage {
     seen: bool,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MessageContent {
     body: Option<String>,
@@ -205,8 +210,33 @@ pub struct MailFolder {
 
 #[derive(Default)]
 pub struct MailOperations {
-    mailbox: Mutex<()>,
-    delivery: Mutex<()>,
+    mailbox: Arc<Mutex<()>>,
+    delivery: KeyedLocks<AccountId>,
+    sent_copy: KeyedLocks<AccountId>,
+}
+
+struct KeyedLocks<K>(StdMutex<HashMap<K, Weak<Mutex<()>>>>);
+
+impl<K> Default for KeyedLocks<K> {
+    fn default() -> Self {
+        Self(StdMutex::new(HashMap::new()))
+    }
+}
+
+impl<K: Eq + Hash> KeyedLocks<K> {
+    fn get(&self, key: K) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
 }
 
 enum MailAuth {
@@ -391,25 +421,37 @@ pub async fn remove_connected_account(
     operations: State<'_, MailOperations>,
     account_id: AccountId,
 ) -> Result<Option<Inbox>, MailError> {
-    let _delivery = operations
-        .delivery
+    let delivery = operations.delivery.get(account_id);
+    let _delivery = delivery
+        .try_lock()
+        .map_err(|_| MailError::AccountRemovalBusy)?;
+    let sent_copy = operations.sent_copy.get(account_id);
+    let _sent_copy = sent_copy
         .try_lock()
         .map_err(|_| MailError::AccountRemovalBusy)?;
     let _mailbox = operations.mailbox.lock().await;
-    let inbox = app
-        .state::<GmailSession>()
-        .forget_account(database(&app, move |db, _| {
-            storage::remove_account(db, account_id, |account, legacy| {
-                if account.uses_gmail_oauth() {
-                    gmail::remove_refresh(&account.email)?;
-                } else if legacy {
-                    delete_credential(account.legacy_credential()?)
-                        .map_err(|_| MailError::LegacyCredentials)?;
-                }
-                Ok(())
-            })
-        }))
-        .await?;
+    let account = database(&app, move |db, _| {
+        storage::account(db, account_id)?.ok_or(MailError::NoAccount)
+    })
+    .await?;
+    let remove = database(&app, move |db, _| {
+        storage::remove_account(db, account_id, |account, legacy| {
+            if account.uses_gmail_oauth() {
+                gmail::remove_refresh(&account.email)?;
+            } else if legacy {
+                delete_credential(account.legacy_credential()?)
+                    .map_err(|_| MailError::LegacyCredentials)?;
+            }
+            Ok(())
+        })
+    });
+    let (inbox, _) = if account.uses_gmail_oauth() {
+        app.state::<GmailSession>()
+            .forget_account(&account.email, remove)
+            .await?
+    } else {
+        remove.await?
+    };
     app.state::<sync::InboxSync>().invalidate_snapshot();
     app.state::<AttachmentPreviews>()
         .cleanup_account(account_id);
@@ -684,36 +726,57 @@ pub async fn read_connected_message(
     folder: String,
     key: MessageKey,
     unread: bool,
+    on_summary: Channel<Option<summary::MessageSummary>>,
 ) -> Result<OpenedMessage, MailError> {
+    let started = Instant::now();
     validate_folder(&folder)?;
     if key.uid == 0 || key.uid_validity == 0 {
         return Err(MailError::MessageMissing);
     }
     if let Some(message) = cached_opened_message(&app, account_id, &folder, key, unread).await {
+        setup_diagnostics::reader(format_args!(
+            "cache_hit ms={}",
+            started.elapsed().as_millis()
+        ));
+        send_reader_summary(&message.content, on_summary);
         return Ok(message);
     }
-    let _operation = match operations.mailbox.try_lock() {
+    let operation = match operations.mailbox.clone().try_lock_owned() {
         Ok(guard) => guard,
         Err(_) => {
-            let guard = operations.mailbox.lock().await;
+            let guard = operations.mailbox.clone().lock_owned().await;
             // A concurrent open may have populated the cache while this command waited.
             if let Some(message) =
                 cached_opened_message(&app, account_id, &folder, key, unread).await
             {
+                send_reader_summary(&message.content, on_summary);
                 return Ok(message);
             }
             guard
         }
     };
+    let queued = started.elapsed();
+    let acquiring = Instant::now();
     let message = foreground_imap(&app, account_id, None, async |connection| {
+        setup_diagnostics::reader(format_args!(
+            "queue_ms={} session_ms={}",
+            queued.as_millis(),
+            acquiring.elapsed().as_millis()
+        ));
         imap::message(connection, &folder, key).await
     })
     .await?;
-    if let Ok(payload) = serde_json::to_vec(&message.content) {
-        let seen = message.seen;
-        let has_attachments = !message.content.attachments.is_empty();
+    send_reader_summary(&message.content, on_summary);
+    let seen = message.seen;
+    let content = message.content.clone();
+    tauri::async_runtime::spawn(async move {
+        // Keep the local write ordered with moves and invalidation of cached bodies.
+        let _operation = operation;
+        let started = Instant::now();
         let saved = database(&app, move |db, _| {
+            let payload = serde_json::to_vec(&content).map_err(|_| MailError::Storage)?;
             storage::save_message(db, account_id, &folder, key, &payload)?;
+            let has_attachments = !content.attachments.is_empty();
             if folder.eq_ignore_ascii_case("INBOX") && (seen || has_attachments) {
                 storage::record_opened_message(db, account_id, key, seen, has_attachments)?;
                 return Ok(true);
@@ -724,8 +787,32 @@ pub async fn read_connected_message(
         if matches!(saved, Ok(true)) {
             app.state::<sync::InboxSync>().invalidate_snapshot();
         }
-    }
+        setup_diagnostics::reader(format_args!(
+            "cache_write ms={}",
+            started.elapsed().as_millis()
+        ));
+    });
+    setup_diagnostics::reader(format_args!(
+        "body_ready ms={}",
+        started.elapsed().as_millis()
+    ));
     Ok(message)
+}
+
+fn send_reader_summary(
+    content: &MessageContent,
+    channel: Channel<Option<summary::MessageSummary>>,
+) {
+    if content.summary.is_some() {
+        return;
+    }
+    let (body, html) = (content.body.clone(), content.html.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let summary = summary::MessageSummarizer::summarize(body.as_deref(), html.as_ref());
+        setup_diagnostics::reader(format_args!("summary ms={}", started.elapsed().as_millis()));
+        let _ = channel.send(summary);
+    });
 }
 
 async fn cached_opened_message(
@@ -816,7 +903,10 @@ pub async fn send_connected_message(
     account_id: AccountId,
     message: OutgoingMessage,
 ) -> Result<SentCopyStatus, MailError> {
-    let _operation = operations.delivery.lock().await;
+    let queued_at = Instant::now();
+    let delivery = operations.delivery.get(account_id);
+    let _operation = delivery.lock().await;
+    setup_diagnostics::delivery("queue", queued_at);
     send_from_account(&app, account_id, message).await
 }
 
@@ -825,6 +915,36 @@ async fn send_from_account(
     account_id: AccountId,
     message: OutgoingMessage,
 ) -> Result<SentCopyStatus, MailError> {
+    let recipients = message.visible_recipients();
+    let (provider_managed, sent) = tokio::time::timeout(
+        Duration::from_secs(120),
+        submit_from_account(app, account_id, message),
+    )
+    .await
+    .map_err(|_| MailError::SendUncertain)??;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        correspondents::remember_addresses(&handle, account_id, recipients).await;
+    });
+    if provider_managed {
+        return Ok(SentCopyStatus::ProviderManaged);
+    }
+    // The local handoff survives a restart. Only an SMTP acceptance can enqueue a copy.
+    let queued_at = Instant::now();
+    let queued = sent_copies::enqueue(app, account_id, sent).await;
+    setup_diagnostics::delivery("sent_copy_enqueue", queued_at);
+    Ok(if queued.is_ok() {
+        SentCopyStatus::Pending
+    } else {
+        SentCopyStatus::Unavailable
+    })
+}
+
+async fn submit_from_account(
+    app: &AppHandle,
+    account_id: AccountId,
+    message: OutgoingMessage,
+) -> Result<(bool, smtp::SentMessage), MailError> {
     let (email, settings, password) = database(app, move |db, directory| {
         let account = storage::account(db, account_id)?.ok_or(MailError::NoAccount)?;
         if account.uses_gmail_oauth() {
@@ -839,28 +959,14 @@ async fn send_from_account(
         Some(password) => MailAuth::Password(password),
         None => MailAuth::OAuth(app.state::<GmailSession>().access(&email).await?),
     };
-    let recipients = message.visible_recipients();
     let sent = smtp::send(&settings, &email, &auth, message).await?;
-    correspondents::remember_addresses(app, account_id, recipients).await;
-    if matches!(auth, MailAuth::OAuth(_)) {
-        return Ok(SentCopyStatus::ProviderManaged);
-    }
-    // A Sent-folder failure must never prompt the user to retry an accepted SMTP submission.
-    let saved = match stored_connection(app, account_id).await {
-        Ok((account, auth)) => imap::save_sent_copy(&account, &auth, &sent).await.is_ok(),
-        Err(_) => false,
-    };
-    Ok(if saved {
-        SentCopyStatus::Saved
-    } else {
-        SentCopyStatus::Unavailable
-    })
+    Ok((matches!(auth, MailAuth::OAuth(_)), sent))
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SentCopyStatus {
-    Saved,
+    Pending,
     ProviderManaged,
     Unavailable,
 }

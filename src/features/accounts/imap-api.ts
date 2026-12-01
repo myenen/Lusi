@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
 export interface ImapAccount {
@@ -170,8 +170,9 @@ export const searchConnectedMessages = (accountId: number, folder: string, reque
   invoke<MessageSearchPage>('search_connected_messages', { accountId, folder, request, searchId });
 export const cancelConnectedSearch = (searchId: string) =>
   invoke<void>('cancel_connected_search', { searchId });
-export const readConnectedMessage = (accountId: number, folder: string, key: MessageKey, unread: boolean) =>
-  invoke<OpenedMessage>('read_connected_message', { accountId, folder, key, unread });
+export const readConnectedMessage = (accountId: number, folder: string, key: MessageKey, unread: boolean,
+  onSummary: (summary: MessageSummary | null) => void) =>
+  invoke<OpenedMessage>('read_connected_message', { accountId, folder, key, unread, onSummary: new Channel(onSummary) });
 export const markOpenedMessageSeen = (accountId: number, folder: string, key: MessageKey) =>
   invoke<void>('update_connected_message', { accountId, folder, key, action: 'read', markOpened: true });
 export interface ConversationEntry {
@@ -196,7 +197,9 @@ export const downloadConnectedAttachment = (accountId: number, folder: string, k
   invoke<AttachmentDownloadResult>('download_connected_attachment', { accountId, folder, key, part });
 export const openConnectedAttachment = (accountId: number, folder: string, key: MessageKey, part: number[]) =>
   invoke<void>('open_connected_attachment', { accountId, folder, key, part });
-export type SentCopyStatus = 'saved' | 'providerManaged' | 'unavailable';
+export type SentCopyStatus = 'pending' | 'providerManaged' | 'unavailable';
+export const onSentCopyFinished = (handler: (copy: { accountId: number; saved: boolean }) => void) =>
+  listen<{ accountId: number; saved: boolean }>('mail:sent-copy-finished', ({ payload }) => handler(payload), { target: 'main' });
 export const sendConnectedMessage = (accountId: number, message: OutgoingMessage) =>
   invoke<SentCopyStatus>('send_connected_message', { accountId, message });
 export const updateConnectedMessage = (accountId: number, folder: string, key: MessageKey, action: MessageAction) =>

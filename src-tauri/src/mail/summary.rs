@@ -39,12 +39,12 @@ static GREETING_RE: LazyLock<Regex> =
 static FOOTER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(FOOTER).expect("footer patterns are valid"));
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct MessageSummary {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MessageSummary {
     points: Vec<SummaryPoint>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SummaryPoint {
     kind: PointKind,
     text: String,

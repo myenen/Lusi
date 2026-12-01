@@ -39,7 +39,7 @@ pub fn open(path: &Path) -> Result<Connection, MailError> {
 fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     let read_version =
         |db: &Connection| db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0));
-    if read_version(db)? == 15 {
+    if read_version(db)? == 16 {
         return Ok(());
     }
     let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -55,7 +55,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             );
         ",
         )?,
-        1..=15 => {}
+        1..=16 => {}
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if version < 2 {
@@ -141,6 +141,9 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
              INSERT INTO account_sequence SELECT 1, COALESCE(MAX(id), 0) FROM account;
              PRAGMA user_version = 15;",
         )?;
+    }
+    if version < 16 {
+        transaction.execute_batch(include_str!("migration-16.sql"))?;
     }
     transaction.commit()
 }
@@ -780,6 +783,7 @@ mod tests {
             "INSERT INTO inbox_sync_state VALUES (?, 1, 1)",
             "INSERT INTO notification_targets VALUES (x'00', ?, 1, 1, 100)",
             "INSERT INTO scheduled_mail (account_id, scheduled_at, wake_at, state, subject, recipients, payload) VALUES (?, 100, 100, 'queued', 'Subject', 'to@example.test', x'00')",
+            "INSERT INTO pending_sent_copies (account_id, message_id, mime) VALUES (?, '<fixture@example.test>', x'00')",
             "INSERT INTO recent_correspondents VALUES (?, 'from@example.test', 'from@example.test', 'Sender', 1)",
         ] {
             db.execute(statement, [third]).unwrap();
@@ -811,6 +815,7 @@ mod tests {
             "inbox_sync_state",
             "notification_targets",
             "scheduled_mail",
+            "pending_sent_copies",
             "recent_correspondents",
         ] {
             let remaining: i64 = db
@@ -835,7 +840,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("mail.sqlite3");
         let mut db = open(&path).unwrap();
-        db.execute_batch("DROP TABLE recent_correspondents; ALTER TABLE account DROP COLUMN signature_is_html; ALTER TABLE account DROP COLUMN signature; DROP TABLE scheduled_mail; DROP TABLE notification_targets; DROP TABLE inbox_sync_state; DROP TABLE opened_messages; ALTER TABLE account DROP COLUMN inbox_unread; PRAGMA user_version = 7;")
+        db.execute_batch("DROP TABLE pending_sent_copies; DROP TABLE recent_correspondents; ALTER TABLE account DROP COLUMN signature_is_html; ALTER TABLE account DROP COLUMN signature; DROP TABLE scheduled_mail; DROP TABLE notification_targets; DROP TABLE inbox_sync_state; DROP TABLE opened_messages; ALTER TABLE account DROP COLUMN inbox_unread; PRAGMA user_version = 7;")
             .unwrap();
         let account = |email: &str| Account {
             email: email.into(),

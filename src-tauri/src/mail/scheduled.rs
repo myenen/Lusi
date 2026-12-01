@@ -1,5 +1,6 @@
 use super::{
-    database, send_from_account, storage, AccountId, MailError, MailOperations, OutgoingMessage,
+    database, send_from_account, sent_copies, setup_diagnostics, storage, AccountId, MailError,
+    MailOperations, OutgoingMessage, SentCopyStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -7,12 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     sync::Notify,
-    time::{sleep, timeout},
+    time::{sleep, timeout, Instant},
 };
 
 const CHANGED: &str = "mail:scheduled-changed";
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
-const SEND_TIMEOUT: Duration = Duration::from_secs(120);
 const CLAIM_SECONDS: i64 = 180;
 const RETRY_SECONDS: i64 = 60;
 
@@ -192,6 +192,7 @@ fn claim(db: &Connection, now: i64) -> rusqlite::Result<Option<Job>> {
     db.query_row(
         "UPDATE scheduled_mail SET state = 'sending', wake_at = ?2
          WHERE id = (SELECT id FROM scheduled_mail WHERE state IN ('queued', 'retrying') AND wake_at <= ?1
+                     AND account_id NOT IN (SELECT account_id FROM scheduled_mail WHERE state = 'sending')
                      ORDER BY wake_at, id LIMIT 1)
          RETURNING id, account_id, payload",
         params![now, now + CLAIM_SECONDS],
@@ -221,7 +222,7 @@ fn finish(
     Ok(())
 }
 
-async fn send(app: &AppHandle, job: Job) {
+async fn send(app: AppHandle, job: Job) {
     let Job {
         id,
         account_id,
@@ -230,21 +231,24 @@ async fn send(app: &AppHandle, job: Job) {
     let result = async {
         let message = serde_json::from_slice(&payload).map_err(|_| MailError::InvalidMessage)?;
         let operations = app.state::<MailOperations>();
-        let _operation = timeout(Duration::from_secs(20), operations.delivery.lock())
-            .await
-            .map_err(|_| MailError::SmtpUnavailable)?;
-        timeout(SEND_TIMEOUT, send_from_account(app, account_id, message))
-            .await
-            .map_err(|_| MailError::SendUncertain)?
-            .map(|_| ())
+        let queued_at = Instant::now();
+        let delivery = operations.delivery.get(account_id);
+        let operation = timeout(Duration::from_secs(20), delivery.lock()).await;
+        setup_diagnostics::delivery("scheduled_queue", queued_at);
+        let _operation = operation.map_err(|_| MailError::SmtpUnavailable)?;
+        send_from_account(&app, account_id, message).await
     }
     .await;
-    let sent = result.is_ok();
-    let _ = database(app, move |db, _| {
-        finish(db, id, result, now()).map_err(|_| MailError::Storage)
+    let provider_managed = matches!(result, Ok(SentCopyStatus::ProviderManaged));
+    if matches!(result, Ok(SentCopyStatus::Unavailable)) {
+        sent_copies::notify_finished(&app, account_id, false);
+    }
+    let _ = database(&app, move |db, _| {
+        finish(db, id, result.map(|_| ()), now()).map_err(|_| MailError::Storage)
     })
     .await;
-    let _ = app.emit_to("main", CHANGED, sent.then_some(account_id));
+    app.state::<ScheduledMail>().changed.notify_one();
+    let _ = app.emit_to("main", CHANGED, provider_managed.then_some(account_id));
 }
 
 pub(crate) async fn run(app: AppHandle) {
@@ -258,7 +262,9 @@ pub(crate) async fn run(app: AppHandle) {
                 return Ok((expired, job, Duration::ZERO));
             }
             let next = db.query_row(
-                "SELECT min(wake_at) FROM scheduled_mail WHERE state IN ('queued', 'retrying', 'sending')",
+                "SELECT min(wake_at) FROM scheduled_mail WHERE state = 'sending'
+                 OR (state IN ('queued', 'retrying')
+                     AND account_id NOT IN (SELECT account_id FROM scheduled_mail WHERE state = 'sending'))",
                 [], |row| row.get::<_, Option<i64>>(0),
             ).map_err(|_| MailError::Storage)?;
             let delay = next.map_or(CHECK_INTERVAL, |next| Duration::from_secs(next.saturating_sub(now).max(1) as u64).min(CHECK_INTERVAL));
@@ -270,7 +276,7 @@ pub(crate) async fn run(app: AppHandle) {
                     let _ = app.emit_to("main", CHANGED, None::<AccountId>);
                 }
                 if let Some(job) = job {
-                    send(&app, job).await;
+                    tauri::async_runtime::spawn(send(app.clone(), job));
                     continue;
                 }
                 delay
@@ -357,6 +363,21 @@ mod tests {
             read(&db, job.id),
             Err(MailError::ScheduleUnavailable)
         ));
+    }
+
+    #[test]
+    fn claims_due_jobs_independently_by_account_and_in_order_within_an_account() {
+        let (_directory, db) = fixture();
+        schedule(&db, 1, 110, draft(), 100).unwrap();
+        schedule(&db, 1, 120, draft(), 100).unwrap();
+        schedule(&db, 2, 130, draft(), 100).unwrap();
+
+        let queued = list(&db).unwrap();
+        assert_eq!(claim(&db, 130).unwrap().unwrap().id, queued[0].id);
+        assert_eq!(claim(&db, 130).unwrap().unwrap().id, queued[2].id);
+        assert!(claim(&db, 130).unwrap().is_none());
+        finish(&db, queued[0].id, Ok(()), 131).unwrap();
+        assert_eq!(claim(&db, 131).unwrap().unwrap().id, queued[1].id);
     }
 
     #[test]

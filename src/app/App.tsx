@@ -6,7 +6,7 @@ import { TooltipProvider } from '../components/ui/Tooltip';
 import { AccountSetup } from '../features/accounts/AccountSetup';
 import {
   imapErrorMessage, inboxFolder, listConnectedAccounts, listConnectedFolders, loadConnectedInbox, onInboxSync, onNotificationOpen, onNotificationReady, readConnectedFolder,
-  onScheduledChanged, takeNotificationOpen,
+  onScheduledChanged, onSentCopyFinished, takeNotificationOpen,
   refreshConnectedInbox, removeConnectedAccount, switchConnectedAccount, updateConnectedMessage, updateConnectedMessages,
   type ConnectedAccount, type ConnectedInbox, type GmailCategory, type ImapHeader, type MessageAction, type MessageKey, type NotificationOpen, type OpenedMessage, type SentCopyStatus,
 } from '../features/accounts/imap-api';
@@ -62,6 +62,7 @@ export function App() {
   const [accountDrafts, setAccountDrafts] = useState<Record<number, Record<string, Draft>>>({});
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [sentRevisions, setSentRevisions] = useState<Record<number, number>>({});
+  const [sentCopyWarnings, setSentCopyWarnings] = useState<Record<number, boolean>>({});
   const deliverySequence = useRef(0);
   const removedAccounts = useRef(new Set<number>());
   const [accountLoadFailed, setAccountLoadFailed] = useState(false);
@@ -120,6 +121,35 @@ export function App() {
     };
   }, [desktop]);
 
+  useEffect(() => {
+    if (!desktop) return;
+    let active = true;
+    const warningTimers = new Map<number, number>();
+    const registration = onSentCopyFinished(({ accountId, saved }) => {
+      if (!active || removedAccounts.current.has(accountId)) return;
+      if (saved) {
+        setSentRevisions((current) => ({ ...current, [accountId]: (current[accountId] ?? 0) + 1 }));
+        return;
+      }
+      setSentCopyWarnings((current) => ({ ...current, [accountId]: true }));
+      window.clearTimeout(warningTimers.get(accountId));
+      warningTimers.set(accountId, window.setTimeout(() => {
+        warningTimers.delete(accountId);
+        setSentCopyWarnings((current) => {
+          const remaining = { ...current };
+          delete remaining[accountId];
+          return remaining;
+        });
+      }, 7000));
+    });
+    void registration.catch(() => {});
+    return () => {
+      active = false;
+      for (const timer of warningTimers.values()) window.clearTimeout(timer);
+      void registration.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, [desktop]);
+
   function queueDelivery(
     accountId: number, mode: ComposeMode, draft: Draft, replacedId: string,
     submit: () => Promise<SentCopyStatus>, confirmed: (copy: SentCopyStatus) => void,
@@ -129,7 +159,9 @@ export function App() {
     void submit().then((copy) => {
       setDeliveries((current) => current.filter((entry) => entry !== job));
       if (removedAccounts.current.has(accountId)) return;
-      setSentRevisions((current) => ({ ...current, [accountId]: (current[accountId] ?? 0) + 1 }));
+      if (copy !== 'pending' && copy !== 'unavailable') {
+        setSentRevisions((current) => ({ ...current, [accountId]: (current[accountId] ?? 0) + 1 }));
+      }
       confirmed(copy);
     }, (error: unknown) => {
       setDeliveries((current) => current.map((entry) => entry === job
@@ -188,6 +220,7 @@ export function App() {
               queueDelivery(inbox.accountId, mode, draft, replacedId, submit, confirmed)}
             forgetDelivery={(id) => setDeliveries((current) => current.filter((entry) => entry.id !== id))}
             sentRevision={sentRevisions[inbox.accountId] ?? 0}
+            sentCopyWarning={sentCopyWarnings[inbox.accountId] ?? false}
             drafts={accountDrafts[inbox.accountId] ?? noDrafts}
             setDrafts={(update) => {
               if (removedAccounts.current.has(inbox.accountId)) return;
@@ -203,7 +236,7 @@ export function App() {
   );
 }
 
-function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncOnOpen, onAccountChanged, onAccountRemove, onRefresh, drafts, setDrafts, scheduledOpen, onScheduledViewChange, deliveries, queueDelivery, forgetDelivery, sentRevision }: {
+function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncOnOpen, onAccountChanged, onAccountRemove, onRefresh, drafts, setDrafts, scheduledOpen, onScheduledViewChange, deliveries, queueDelivery, forgetDelivery, sentRevision, sentCopyWarning }: {
   ui: ReturnType<typeof useUiPreferences>;
   themeId: string;
   colorScheme: 'light' | 'dark';
@@ -220,6 +253,7 @@ function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncO
   queueDelivery: SubmitDelivery;
   forgetDelivery: (id: string) => void;
   sentRevision: number;
+  sentCopyWarning: boolean;
   setDrafts: (update: (current: Record<string, Draft>) => Record<string, Draft>) => void;
 }) {
   const { preferences, locale, update } = ui;
@@ -335,11 +369,12 @@ function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncO
   const sending = deliveries.some(({ error }) => error === undefined);
   const noticeText = typeof notice === 'object'
     ? 'count' in notice ? labels.bulkUpdated(notice.count) : imapErrorMessage(notice.switchError, labels.imapErrors) :
-    notice === 'sent' ? labels.messageSent : notice === 'sentWithoutCopy' ? labels.sentWithoutCopy :
     notice === 'scheduled' ? labels.messageScheduled :
     notice === 'archive' ? labels.messageArchived :
     notice === 'trash' ? labels.messageTrashed : notice === 'restore' ? labels.messageRestored :
     notice === 'notificationMissing' ? labels.notificationMissing : undefined;
+  const deliveryNotice = sentCopyWarning || notice === 'sentWithoutCopy' ? labels.sentWithoutCopy
+    : notice === 'sent' ? labels.messageSent : undefined;
 
   useEffect(() => {
     let current = true;
@@ -930,8 +965,8 @@ function MailboxWorkspace({ ui, themeId, colorScheme, inbox, notification, syncO
           setDrafts((current) => current[failedDelivery.id] ? current : { ...current, [failedDelivery.id]: failedDelivery.draft });
           setComposer({ id: failedDelivery.id, mode: failedDelivery.mode });
         }}>{labels.reopenFailedDraft}</button>
-      </div> : (quickSwitching || noticeText || sending || pendingActions.length > 0) && <div className="mail-notice" role={switchFailed ? 'alert' : 'status'}>
-        {quickSwitching ? labels.switchingAccount : sending ? labels.sendingMessage : noticeText ?? labels.syncingActions}
+      </div> : (quickSwitching || deliveryNotice || noticeText || sending || pendingActions.length > 0) && <div className="mail-notice" role={switchFailed ? 'alert' : 'status'}>
+        {quickSwitching ? labels.switchingAccount : deliveryNotice ?? (sending ? labels.sendingMessage : noticeText ?? labels.syncingActions)}
       </div>}
       {flight > 0 && <span key={flight} className="send-bird" aria-hidden="true" />}
     </>

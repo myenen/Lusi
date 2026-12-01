@@ -11,12 +11,14 @@ use lettre::transport::smtp::{
     Error,
 };
 use lettre::{
+    address::Envelope,
     message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart},
     Address, Message,
 };
 use mail_parser::decoders::html::{html_to_text, text_to_html};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use tokio::time::Instant;
 
 const ATTACHMENT_LIMIT: usize = 5 * 1024 * 1024;
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -196,31 +198,54 @@ pub(super) async fn send(
     auth: &MailAuth,
     message: OutgoingMessage,
 ) -> Result<SentMessage, MailError> {
-    let message = message.build(email)?;
-    let id = message
-        .headers()
-        .get_raw("Message-ID")
-        .ok_or(MailError::InvalidMessage)?
-        .to_owned();
-    let mime = message.formatted();
-    let mut session =
-        tokio::time::timeout(Duration::from_secs(15), authenticate(settings, email, auth))
-            .await
-            .map_err(|_| MailError::SmtpUnavailable)??;
-    match tokio::time::timeout(
-        Duration::from_secs(35),
-        session.send(message.envelope(), &mime),
-    )
-    .await
-    {
+    let started_at = Instant::now();
+    let sender = email.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let message = message.build(&sender)?;
+        let id = message
+            .headers()
+            .get_raw("Message-ID")
+            .ok_or(MailError::InvalidMessage)?
+            .to_owned();
+        let mime = message.formatted();
+        Ok((message.envelope().clone(), SentMessage { id, mime }))
+    })
+    .await;
+    setup_diagnostics::delivery("mime", started_at);
+    let (envelope, sent) = prepared.map_err(|_| MailError::InvalidMessage)??;
+    let started_at = Instant::now();
+    let connection =
+        tokio::time::timeout(Duration::from_secs(15), authenticate(settings, email, auth)).await;
+    setup_diagnostics::delivery("tls_and_auth", started_at);
+    let session = connection.map_err(|_| MailError::SmtpUnavailable)??;
+    submit(session, &envelope, &sent.mime).await?;
+    Ok(sent)
+}
+
+async fn submit(
+    mut session: AsyncSmtpConnection,
+    envelope: &Envelope,
+    mime: &[u8],
+) -> Result<(), MailError> {
+    let started_at = Instant::now();
+    let response =
+        tokio::time::timeout(Duration::from_secs(35), session.send(envelope, mime)).await;
+    match response {
         Ok(Ok(_)) => {
-            let _ = tokio::time::timeout(Duration::from_secs(1), session.quit()).await;
-            Ok(SentMessage { id, mime })
+            setup_diagnostics::delivery("smtp_acceptance", started_at);
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), session.quit()).await;
+            });
+            Ok(())
         }
         Ok(Err(error)) if error.status().is_some() || error.is_client() => {
+            setup_diagnostics::delivery("smtp_rejected", started_at);
             Err(MailError::SendRejected)
         }
-        _ => Err(MailError::SendUncertain),
+        _ => {
+            setup_diagnostics::delivery("smtp_uncertain", started_at);
+            Err(MailError::SendUncertain)
+        }
     }
 }
 
@@ -307,6 +332,7 @@ async fn authenticate(
     email: &str,
     auth: &MailAuth,
 ) -> Result<AsyncSmtpConnection, MailError> {
+    let started_at = Instant::now();
     let parameters = TlsParameters::builder(settings.host.clone())
         .set_min_tls_version(TlsVersion::Tlsv12)
         .build_native()
@@ -342,6 +368,7 @@ async fn authenticate(
         return Err(MailError::SmtpTls);
     }
     setup_diagnostics::record(format_args!("smtp tls ok"));
+    setup_diagnostics::delivery("tls_ready", started_at);
     let mechanisms = match auth {
         MailAuth::Password(_) => DEFAULT_MECHANISMS,
         MailAuth::OAuth(_) => &[Mechanism::Xoauth2],
@@ -352,10 +379,10 @@ async fn authenticate(
     };
     setup_diagnostics::record(format_args!("smtp auth start mechanism={mechanism}"));
     let credential = Credentials::new(settings.login(email).to_owned(), auth.secret().to_owned());
-    let reply = session
-        .auth(&[mechanism], &credential)
-        .await
-        .map_err(|error| report_error("auth", &error))?;
+    let started_at = Instant::now();
+    let reply = session.auth(&[mechanism], &credential).await;
+    setup_diagnostics::delivery("smtp_auth", started_at);
+    let reply = reply.map_err(|error| report_error("auth", &error))?;
     setup_diagnostics::record(format_args!("smtp auth status={}", u16::from(reply.code())));
     if !reply.has_code(235) {
         return Err(MailError::SmtpLoginRejected);
@@ -507,6 +534,96 @@ mod tests {
                 .unwrap()
                 .start_tls
         );
+    }
+
+    #[test]
+    fn confirms_smtp_acceptance_before_quit_and_keeps_a_missing_data_reply_uncertain() {
+        tauri::async_runtime::block_on(async {
+            for accepted in [true, false] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let (release_quit, wait_for_acknowledgment) = tokio::sync::oneshot::channel();
+                let server = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    stream
+                        .get_mut()
+                        .write_all(b"220 fixture.test ESMTP\r\n")
+                        .await
+                        .unwrap();
+                    let mut line = String::new();
+                    for (command, reply) in [
+                        ("EHLO ", b"250 fixture.test\r\n".as_slice()),
+                        ("MAIL FROM:", b"250 Sender OK\r\n"),
+                        ("RCPT TO:", b"250 Recipient OK\r\n"),
+                        ("DATA\r\n", b"354 Start mail input\r\n"),
+                    ] {
+                        line.clear();
+                        stream.read_line(&mut line).await.unwrap();
+                        assert!(line.starts_with(command), "{line}");
+                        stream.get_mut().write_all(reply).await.unwrap();
+                    }
+                    loop {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == ".\r\n" {
+                            break;
+                        }
+                    }
+                    if !accepted {
+                        return;
+                    }
+                    stream
+                        .get_mut()
+                        .write_all(b"250 Message accepted\r\n")
+                        .await
+                        .unwrap();
+                    line.clear();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, "QUIT\r\n");
+                    wait_for_acknowledgment.await.unwrap();
+                    stream
+                        .get_mut()
+                        .write_all(b"221 Goodbye\r\n")
+                        .await
+                        .unwrap();
+                });
+                let connection = AsyncSmtpConnection::connect_tokio1(
+                    address,
+                    Some(Duration::from_secs(2)),
+                    &ClientId::default(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                let envelope = Envelope::new(
+                    Some("from@example.test".parse().unwrap()),
+                    vec!["to@example.test".parse().unwrap()],
+                )
+                .unwrap();
+                let result = tokio::time::timeout(
+                    Duration::from_millis(750),
+                    submit(
+                        connection,
+                        &envelope,
+                        b"Subject: Fixture\r\n\r\nFixture\r\n",
+                    ),
+                )
+                .await
+                .unwrap();
+                if accepted {
+                    assert_eq!(result, Ok(()));
+                    release_quit.send(()).unwrap();
+                } else {
+                    assert_eq!(result, Err(MailError::SendUncertain));
+                }
+                tokio::time::timeout(Duration::from_secs(2), server)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        });
     }
 
     #[test]

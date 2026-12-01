@@ -28,6 +28,7 @@ fn main() -> tauri::Result<()> {
         .manage(mail::AttachmentPreviews::default())
         .manage(mail::sync::InboxSync::default())
         .manage(mail::scheduled::ScheduledMail::default())
+        .manage(mail::sent_copies::SentCopies::default())
         .manage(unread_badge::UnreadBadge::default())
         .on_window_event(desktop::handle_window_event)
         .setup(|app| {
@@ -42,6 +43,7 @@ fn main() -> tauri::Result<()> {
             tauri::async_runtime::spawn(mail::sync::coalesce_reconciliations(app.handle().clone()));
             tauri::async_runtime::spawn(mail::sync::watch_for_wake(app.handle().clone()));
             tauri::async_runtime::spawn(mail::scheduled::run(app.handle().clone()));
+            tauri::async_runtime::spawn(mail::sent_copies::run(app.handle().clone()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

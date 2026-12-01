@@ -1,4 +1,4 @@
-use super::{address_domain, discovery::is_gmail_domain, Inbox, MailError};
+use super::{address_domain, discovery::is_gmail_domain, Inbox, KeyedLocks, MailError};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::{Client, Response, StatusCode, Url};
 use ring::{
@@ -185,17 +185,21 @@ pub(super) struct AuthorizedAccount {
 }
 
 #[derive(Default)]
-pub struct GmailSession(Arc<Mutex<HashMap<String, AccessToken>>>);
+pub struct GmailSession {
+    saved: Arc<Mutex<HashMap<String, AccessToken>>>,
+    operations: KeyedLocks<String>,
+}
 
 impl GmailSession {
     pub(super) async fn forget_account(
         &self,
+        email: &str,
         remove: impl Future<Output = Result<(Option<Inbox>, String), MailError>>,
-    ) -> Result<Option<Inbox>, MailError> {
-        let mut saved = self.0.lock().await;
-        let (inbox, email) = remove.await?;
-        saved.remove(&email);
-        Ok(inbox)
+    ) -> Result<(Option<Inbox>, String), MailError> {
+        let _operation = self.operations.get(email.to_owned()).lock_owned().await;
+        let result = remove.await?;
+        self.saved.lock().await.remove(email);
+        Ok(result)
     }
 
     pub(super) async fn save_authorized(
@@ -204,27 +208,32 @@ impl GmailSession {
         access: AccessToken,
         save: impl Future<Output = Result<Inbox, MailError>>,
     ) -> Result<Inbox, MailError> {
-        let mut saved = self.0.lock().await;
+        let _operation = self.operations.get(email.clone()).lock_owned().await;
         let inbox = save.await?;
-        saved.insert(email, access);
+        self.saved.lock().await.insert(email, access);
         Ok(inbox)
     }
 
     pub(super) async fn access(&self, email: &str) -> Result<Zeroizing<String>, MailError> {
-        let mut saved = self.0.clone().lock_owned().await;
-        if let Some(token) = saved
-            .get(email)
+        let email = email.to_owned();
+        let operation = self.operations.get(email.clone()).lock_owned().await;
+        if let Some(token) = self
+            .saved
+            .lock()
+            .await
+            .get(&email)
             .filter(|token| token.is_usable(Instant::now(), SystemTime::now()))
         {
             return Ok(token.value.clone());
         }
-        let email = email.to_owned();
+        let saved = self.saved.clone();
         // IDLE can be interrupted by a refresh request. Let the exchange finish independently
         // so a rotated refresh token is stored even if its caller stops waiting.
         tauri::async_runtime::spawn(async move {
+            let _operation = operation;
             let access = Self::refresh(&email).await?;
             let value = access.value.clone();
-            saved.insert(email, access);
+            saved.lock().await.insert(email, access);
             Ok(value)
         })
         .await

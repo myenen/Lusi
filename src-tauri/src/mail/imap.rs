@@ -1,6 +1,7 @@
 use super::imap_session::{Connection as MailConnection, ImapConnection};
 use super::{
     attachments,
+    reader_parts::ReaderParts,
     search::{SearchPage, SearchRequest},
     validate_folder, Account, BatchActionResult, FolderKind, MailAuth, MailError, MailFolder,
     MailHeader, MessageAction, MessageKey, OlderMessages, OpenedMessage,
@@ -27,7 +28,9 @@ use tokio_native_tls::{TlsConnector, TlsStream};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const HEADER_QUERY: &str = "(UID FLAGS BODYSTRUCTURE BODY.PEEK[HEADER]<0.16384>)";
-const BODY_QUERY: &str = "(UID FLAGS BODYSTRUCTURE RFC822.SIZE BODY.PEEK[]<0.1048577>)";
+const BODY_QUERY: &str = "(UID FLAGS BODYSTRUCTURE RFC822.SIZE BODY.PEEK[]<0.65537>)";
+const FULL_BODY_QUERY: &str = "(UID FLAGS BODYSTRUCTURE RFC822.SIZE BODY.PEEK[]<0.1048577>)";
+const FAST_BODY_LIMIT: usize = 65_536;
 const BODY_LIMIT: usize = 1_048_576;
 pub(super) const WINDOW_SIZE: u32 = 50;
 
@@ -1341,44 +1344,106 @@ async fn fetch_message<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debu
     if mailbox.uid_validity != Some(key.uid_validity) {
         return Err(MailError::MailboxChanged);
     }
+    let mut raw = fetch_raw_message(session, key.uid, BODY_QUERY, FAST_BODY_LIMIT).await?;
+    let mut selected = None;
+    if raw.truncated {
+        if let Some(parts) = raw.parts.take() {
+            selected = parts
+                .fetch(session, key.uid)
+                .await?
+                .filter(|(body, html)| body.is_some() || html.is_some());
+        }
+        if selected.is_none() {
+            raw = fetch_raw_message(session, key.uid, FULL_BODY_QUERY, BODY_LIMIT).await?;
+        }
+    }
+    let started = Instant::now();
+    let body_truncated = raw.truncated && selected.is_none();
+    let (body, html) = selected.unwrap_or_else(|| super::html::read_body(&raw.bytes));
+    let reply = super::reply::details(&raw.bytes, email);
+    super::setup_diagnostics::reader(format_args!(
+        "body_decode ms={}",
+        started.elapsed().as_millis()
+    ));
+    Ok(OpenedMessage {
+        content: super::MessageContent {
+            body,
+            body_truncated,
+            html,
+            attachments: raw.attachments,
+            summary: None,
+            reply,
+        },
+        seen: raw.seen,
+    })
+}
+
+struct RawReaderMessage {
+    bytes: Vec<u8>,
+    attachments: Vec<attachments::Attachment>,
+    seen: bool,
+    truncated: bool,
+    parts: Option<ReaderParts>,
+}
+
+async fn fetch_raw_message<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(
+    session: &mut Session<T>,
+    uid: u32,
+    query: &str,
+    limit: usize,
+) -> Result<RawReaderMessage, MailError> {
+    let started = Instant::now();
     let mut fetches = session
-        .uid_fetch(key.uid.to_string(), BODY_QUERY)
+        .uid_fetch(uid.to_string(), query)
         .await
         .map_err(|_| MailError::Inbox)?;
     let mut result = Err(MailError::MessageMissing);
+    let mut transferred = 0;
     while let Some(fetch) = fetches.try_next().await.map_err(|_| MailError::Inbox)? {
-        if fetch.uid != Some(key.uid) {
+        if fetch.uid != Some(uid) {
             continue;
         }
         let Some(bytes) = fetch.body() else {
             continue;
         };
-        let body_truncated =
-            bytes.len() > BODY_LIMIT || fetch.size.is_some_and(|size| size as usize > BODY_LIMIT);
-        let bytes = &bytes[..bytes.len().min(BODY_LIMIT)];
-        let (body, html) = super::html::read_body(bytes);
-        let attachments = fetch
-            .bodystructure()
+        transferred += bytes.len();
+        let size = fetch
+            .size
+            .map_or(bytes.len(), |size| size as usize)
+            .max(bytes.len());
+        let truncated = size > limit;
+        let structure = fetch.bodystructure();
+        let attachments = structure
             .map(|structure| {
                 attachments::list(structure)
                     .map(|entry| entry.attachment)
                     .collect()
             })
             .unwrap_or_default();
-        let summary = super::summary::MessageSummarizer::summarize(body.as_deref(), html.as_ref());
-        result = Ok(OpenedMessage {
-            content: super::MessageContent {
-                body,
-                body_truncated,
-                html,
-                attachments,
-                summary,
-                reply: super::reply::details(bytes, email),
-            },
+        let parts = if truncated
+            && limit == FAST_BODY_LIMIT
+            && (bytes.windows(4).any(|pair| pair == b"\r\n\r\n")
+                || bytes.windows(2).any(|pair| pair == b"\n\n"))
+        {
+            structure.and_then(|value| ReaderParts::plan(value, size.min(BODY_LIMIT) - limit))
+        } else {
+            None
+        };
+        result = Ok(RawReaderMessage {
+            bytes: bytes[..bytes.len().min(limit)].to_vec(),
+            attachments,
             seen: fetch.flags().any(|flag| flag == Flag::Seen),
+            truncated,
+            parts,
         });
     }
-    result
+    let result = result?;
+    super::setup_diagnostics::reader(format_args!(
+        "raw_fetch ms={} bytes={transferred} prefix={}",
+        started.elapsed().as_millis(),
+        limit == FAST_BODY_LIMIT
+    ));
+    Ok(result)
 }
 
 fn clean_header(text: Option<&str>, limit: usize) -> String {
@@ -1839,10 +1904,13 @@ mod tests {
                         &format!("* 1 FETCH (UID 17 FLAGS (\\Seen) BODYSTRUCTURE {structure})\r\n")).await;
                     exchange(&mut server, r#"EXAMINE "INBOX""#, selected).await;
                     let body = "Content-Type: text/plain\r\n\r\nExample body.\r\n";
-                    exchange(&mut server, &format!("UID FETCH 17 {BODY_QUERY}"), &format!(
+                    let raw = format!(
                         "* 1 FETCH (UID 17 BODYSTRUCTURE {structure} RFC822.SIZE {} BODY[]<0> {{{}}}\r\n{body})\r\n",
                         BODY_LIMIT + 2, body.len()
-                    )).await;
+                    );
+                    exchange(&mut server, &format!("UID FETCH 17 {BODY_QUERY}"), &raw).await;
+                    exchange(&mut server, "UID FETCH 17 (UID BODY.PEEK[1.1]<0.5>)", "").await;
+                    exchange(&mut server, &format!("UID FETCH 17 {FULL_BODY_QUERY}"), &raw).await;
                     for _ in 0..2 {
                         exchange(&mut server, r#"EXAMINE "INBOX""#, selected).await;
                         exchange(&mut server, "UID FETCH 17 (UID BODYSTRUCTURE)",
@@ -1861,6 +1929,51 @@ mod tests {
                 assert_eq!(serde_json::to_value(&message.content.attachments[0]).unwrap()["name"], "price.pdf");
                 assert_eq!(fetch_attachment(&mut session, "INBOX", key, vec![1, 2]).await, Err(MailError::AttachmentUnavailable));
                 assert_eq!(fetch_attachment(&mut session, "INBOX", key, vec![2]).await.unwrap().1, b"PDF\0");
+                fixture.await.unwrap();
+            }).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn large_multipart_reader_fetches_text_and_only_referenced_inline_images() {
+        tauri::async_runtime::block_on(async {
+            timeout(Duration::from_secs(5), async {
+                let (client, server) = duplex(4096);
+                let fixture = tokio::spawn(async move {
+                    let mut server = BufReader::new(server);
+                    exchange(&mut server, r#"LOGIN "mail@example.test" "fixture-only""#, "").await;
+                    exchange(&mut server, r#"EXAMINE "INBOX""#, "* 1 EXISTS\r\n* OK [UIDVALIDITY 20] stable\r\n").await;
+                    let markup = r#"<p>Example HTML</p><img src="cid:logo"><script>unsafe</script>"#;
+                    let plain = "Plan =C7ar=FEamba.";
+                    let image = "iVBORw0KGgo=";
+                    let structure = format!(
+                        r#"((("TEXT" "PLAIN" ("CHARSET" "iso-8859-9") NIL NIL "QUOTED-PRINTABLE" {} 1)(("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "7BIT" {} 1)("IMAGE" "PNG" NIL "<logo>" NIL "BASE64" {} NIL ("INLINE" NIL))("IMAGE" "PNG" NIL "<unused>" NIL "BASE64" {} NIL ("INLINE" NIL)) "RELATED") "ALTERNATIVE")("APPLICATION" "PDF" NIL NIL NIL "BASE64" 2500000 NIL ("ATTACHMENT" ("FILENAME" "price.pdf"))) "MIXED")"#,
+                        plain.len(), markup.len(), image.len(), image.len(),
+                    );
+                    let header = "From: sender@example.test\r\nReply-To: reply@example.test\r\n\r\n";
+                    let prefix = format!("{header}{}", "A".repeat(FAST_BODY_LIMIT + 1 - header.len()));
+                    exchange(&mut server, &format!("UID FETCH 17 {BODY_QUERY}"), &format!(
+                        "* 1 FETCH (UID 17 BODYSTRUCTURE {structure} RFC822.SIZE 2500100 BODY[]<0> {{{}}}\r\n{prefix})\r\n", prefix.len(),
+                    )).await;
+                    exchange(&mut server, &format!("UID FETCH 17 (UID BODY.PEEK[1.1]<0.{}> BODY.PEEK[1.2.1]<0.{}>)", plain.len() + 1, markup.len() + 1), &format!(
+                        "* 1 FETCH (UID 17 BODY[1.1]<0> {{{}}}\r\n{plain} BODY[1.2.1]<0> {{{}}}\r\n{markup})\r\n", plain.len(), markup.len(),
+                    )).await;
+                    exchange(&mut server, &format!("UID FETCH 17 (UID BODY.PEEK[1.2.2]<0.{}>)", image.len() + 1), &format!(
+                        "* 1 FETCH (UID 17 BODY[1.2.2]<0> {{{}}}\r\n{image})\r\n", image.len(),
+                    )).await;
+                    let mut line = String::new();
+                    assert_eq!(server.read_line(&mut line).await.unwrap(), 0);
+                });
+                let mut session = Client::new(client).login("mail@example.test", "fixture-only").await.unwrap();
+                let message = fetch_message(&mut session, "INBOX", MessageKey { uid_validity: 20, uid: 17 }, "mail@example.test").await.unwrap();
+                assert_eq!(message.content.body.as_deref(), Some("Plan Çarşamba."));
+                assert!(!message.content.body_truncated);
+                let markup = message.content.html.unwrap();
+                assert!(markup.sanitized_content().contains("data:image/png;base64,"));
+                assert!(!markup.sanitized_content().contains("unsafe"));
+                assert_eq!(message.content.attachments[0].part, [2]);
+                assert_eq!(serde_json::to_value(message.content.reply).unwrap()["to"], serde_json::json!(["reply@example.test"]));
+                drop(session);
                 fixture.await.unwrap();
             }).await.unwrap();
         });

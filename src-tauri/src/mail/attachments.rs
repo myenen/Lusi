@@ -20,7 +20,7 @@ pub(super) fn wire_limit(encoding: Encoding) -> usize {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Attachment {
     pub part: Vec<u32>,
@@ -78,14 +78,7 @@ fn collect(structure: &BodyStructure<'_>, path: &mut Vec<u32>, parts: &mut Vec<A
                 is_image: common.ty.ty.eq_ignore_ascii_case("image"),
             },
             octets: other.octets,
-            encoding: match other.transfer_encoding {
-                ContentEncoding::SevenBit | ContentEncoding::EightBit | ContentEncoding::Binary => {
-                    Some(Encoding::None)
-                }
-                ContentEncoding::Base64 => Some(Encoding::Base64),
-                ContentEncoding::QuotedPrintable => Some(Encoding::QuotedPrintable),
-                ContentEncoding::Other(_) => None,
-            },
+            encoding: transfer_encoding(&other.transfer_encoding),
         });
     }
 }
@@ -220,7 +213,18 @@ pub(super) fn save_download(
     })
 }
 
-fn parameter<'a>(params: &'a BodyParams<'_>, key: &str) -> Option<&'a str> {
+pub(super) fn transfer_encoding(encoding: &ContentEncoding<'_>) -> Option<Encoding> {
+    match encoding {
+        ContentEncoding::SevenBit | ContentEncoding::EightBit | ContentEncoding::Binary => {
+            Some(Encoding::None)
+        }
+        ContentEncoding::Base64 => Some(Encoding::Base64),
+        ContentEncoding::QuotedPrintable => Some(Encoding::QuotedPrintable),
+        ContentEncoding::Other(_) => None,
+    }
+}
+
+pub(super) fn parameter<'a>(params: &'a BodyParams<'_>, key: &str) -> Option<&'a str> {
     params
         .as_ref()?
         .iter()

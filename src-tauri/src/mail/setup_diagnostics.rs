@@ -15,3 +15,18 @@ pub(super) fn record(event: Arguments<'_>) {
         );
     }
 }
+
+pub(super) fn reader(event: Arguments<'_>) {
+    if std::env::var("LUSI_READER_DIAGNOSTICS").as_deref() == Ok("1") {
+        eprintln!("lusi-reader {event}");
+    }
+}
+
+pub(super) fn delivery(stage: &'static str, started_at: tokio::time::Instant) {
+    if std::env::var("LUSI_DELIVERY_DIAGNOSTICS").as_deref() == Ok("1") {
+        eprintln!(
+            "lusi-delivery stage={stage} elapsed_ms={}",
+            started_at.elapsed().as_millis()
+        );
+    }
+}
