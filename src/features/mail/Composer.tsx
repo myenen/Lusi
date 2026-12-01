@@ -62,6 +62,7 @@ export function Composer({ ref, accountId, draft, mode, onChange, onClose, onDis
   const fieldId = useId();
   const [showCopies, setShowCopies] = useState(Boolean(draft.cc || draft.bcc));
   const [sending, setSending] = useState(false);
+  const [addingImage, setAddingImage] = useState(false);
   const [failure, setFailure] = useState(sendFailure);
   const uncertain = sendFailure === 'sendUncertain';
   const [layout, setLayout] = useState<'docked' | 'expanded'>('docked');
@@ -113,7 +114,7 @@ export function Composer({ ref, accountId, draft, mode, onChange, onClose, onDis
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending.current || uncertain) return;
+    if (pending.current || uncertain || addingImage) return;
     const to = splitAddresses(draft.to);
     if (!to.length) {
       setFailure('invalidMessage');
@@ -199,6 +200,7 @@ export function Composer({ ref, accountId, draft, mode, onChange, onClose, onDis
             </Fragment>;
           })}</div>
           <ComposerEditor body={draft.body} editor={draft.editor} disabled={sending} showFormatting={showFormatting}
+            addingImage={addingImage} onImagePending={setAddingImage}
             onChange={(editor) => change('editor', editor)} />
           {draft.files.length > 0 && <ul className="composer-attachments" aria-label={labels.attachments}>
             {draft.files.map((file, index) => <li className="composer-attachment" key={`${index}-${file.name}`}>
@@ -230,7 +232,7 @@ export function Composer({ ref, accountId, draft, mode, onChange, onClose, onDis
             change('files', files);
           }
         }} />
-        <button className="compose-button" type="submit" disabled={sending || uncertain}>
+        <button className="compose-button" type="submit" disabled={sending || uncertain || addingImage}>
           {scheduling ? <Clock3 size={16} aria-hidden="true" /> : <Send size={16} aria-hidden="true" />}
           {scheduling ? labels.scheduleSend : labels.send}
         </button>

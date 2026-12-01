@@ -1526,6 +1526,45 @@ describe('connected mailbox', () => {
     expect(invoke).toHaveBeenCalledWith('update_connected_message', { accountId: 1, folder: 'INBOX', key: fixtureKey, action: 'archive' }, undefined);
     expect(screen.queryByRole('button', { name: /Inbox message/ })).toBeNull();
   });
+
+  it('includes dropped images and clipboard screenshots in the outgoing HTML', async () => {
+    const invoke = mockMailbox();
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Compose' }));
+    const composer = within(screen.getByRole('dialog', { name: 'New message' }));
+    fireEvent.change(composer.getByLabelText('To'), { target: { value: 'recipient@example.test' } });
+    const body = composer.getByRole('textbox', { name: 'Message body' });
+    const pixel = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    const bytes = Uint8Array.from(atob(pixel), (character) => character.charCodeAt(0));
+    const graphic = new File([bytes], 'chart.gif');
+    const screenshot = new File([bytes], 'screenshot.gif', { type: 'image/gif' });
+
+    fireEvent.drop(body, { dataTransfer: { files: [graphic] } });
+    expect(await composer.findByRole('img', { name: 'chart' })).toBeTruthy();
+    fireEvent.click(composer.getByRole('button', { name: 'HTML' }));
+    const source = composer.getByRole<HTMLTextAreaElement>('textbox', { name: 'HTML source' });
+    source.setSelectionRange(source.value.length, source.value.length);
+    fireEvent.paste(source, {
+      clipboardData: { files: [], items: [{ kind: 'file', getAsFile: () => screenshot }] },
+    });
+    await vi.waitFor(() => expect(source.value).toContain('alt="screenshot"'));
+    fireEvent.click(composer.getByRole('button', { name: 'Rich text' }));
+    const picture = composer.getByRole('img', { name: 'screenshot' });
+    Object.defineProperty(picture, 'naturalWidth', { value: 200 });
+    fireEvent.click(picture);
+    const handles = within(composer.getByRole('group', { name: 'Resize image' }));
+    expect(handles.getAllByRole('button')).toHaveLength(4);
+    fireEvent.keyDown(handles.getByRole('button', { name: 'Resize from bottom right' }), { key: 'ArrowLeft', shiftKey: true });
+    expect(picture.getAttribute('width')).toBe('175');
+    fireEvent.click(composer.getByRole('button', { name: 'Send' }));
+    await screen.findByText('Message accepted by the outgoing server.');
+    expect(invoke).toHaveBeenCalledWith('send_connected_message', expect.objectContaining({
+      message: expect.objectContaining({
+        html: expect.stringMatching(new RegExp(`data:image/gif;base64,${pixel}.*data:image/gif;base64,${pixel}[^>]*width="175"`)),
+        attachments: [],
+      }),
+    }), undefined);
+  });
   it('reveals the sidebar, list and reader on startup', async () => {
     mockMailbox();
     vi.stubGlobal('matchMedia', (query: string) => ({
