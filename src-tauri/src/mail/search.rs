@@ -1,81 +1,5 @@
-use super::{MailError, MessageKey};
+use super::{MailError, MailHeader, MessageKey};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Mutex,
-};
-use tokio::sync::oneshot;
-
-const MAX_EARLY_CANCELLATIONS: usize = 64;
-
-#[derive(Default)]
-pub(crate) struct SearchRequests(Mutex<RequestState>);
-
-#[derive(Default)]
-struct RequestState {
-    active: HashMap<String, Option<oneshot::Sender<()>>>,
-    cancelled: VecDeque<String>,
-}
-
-pub(super) struct SearchTicket<'a> {
-    requests: &'a SearchRequests,
-    id: String,
-    pub(super) cancelled: oneshot::Receiver<()>,
-}
-
-impl Drop for SearchTicket<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.requests.0.lock() {
-            state.active.remove(&self.id);
-        }
-    }
-}
-
-impl SearchRequests {
-    pub(super) fn start(&self, id: String) -> Result<SearchTicket<'_>, MailError> {
-        validate_search_id(&id)?;
-        let mut state = self.0.lock().map_err(|_| MailError::Inbox)?;
-        if let Some(position) = state.cancelled.iter().position(|entry| entry == &id) {
-            state.cancelled.remove(position);
-            return Err(MailError::SearchCancelled);
-        }
-        if state.active.contains_key(&id) {
-            return Err(MailError::InvalidSettings);
-        }
-        let (cancel, cancelled) = oneshot::channel();
-        state.active.insert(id.clone(), Some(cancel));
-        Ok(SearchTicket {
-            requests: self,
-            id,
-            cancelled,
-        })
-    }
-
-    pub(super) fn cancel(&self, id: String) -> Result<(), MailError> {
-        validate_search_id(&id)?;
-        let mut state = self.0.lock().map_err(|_| MailError::Inbox)?;
-        if let Some(active) = state.active.get_mut(&id) {
-            if let Some(cancel) = active.take() {
-                let _ = cancel.send(());
-            }
-        } else if !state.cancelled.contains(&id) {
-            // The webview can cancel before the async search command starts.
-            if state.cancelled.len() == MAX_EARLY_CANCELLATIONS {
-                state.cancelled.pop_front();
-            }
-            state.cancelled.push_back(id);
-        }
-        Ok(())
-    }
-}
-
-fn validate_search_id(id: &str) -> Result<(), MailError> {
-    if id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(MailError::InvalidSettings)
-    }
-}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,33 +58,72 @@ pub struct SearchPage {
     pub(super) next_cursor: Option<MessageKey>,
 }
 
+pub(super) fn match_cached(
+    mut headers: Vec<MailHeader>,
+    request: &SearchRequest,
+) -> Vec<MailHeader> {
+    // Match both common lowercase spellings of dotted and dotless Turkish I.
+    fn fold(text: &str) -> String {
+        text.chars()
+            .flat_map(|letter| match letter {
+                'İ' | 'ı' => 'i'.to_lowercase(),
+                _ => letter.to_lowercase(),
+            })
+            .collect()
+    }
+    let needle = fold(&request.query);
+    headers.retain(|header| {
+        (!request.unread_only || header.unread)
+            && [&header.sender, &header.address, &header.subject]
+                .into_iter()
+                .any(|field| fold(field).contains(&needle))
+    });
+    if request.oldest_first {
+        headers.reverse();
+    }
+    headers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cancellation_is_scoped_to_its_request_and_can_arrive_before_registration() {
-        let requests = SearchRequests::default();
-        let first = "1".repeat(32);
-        let second = "2".repeat(32);
-        let mut in_flight = requests.start(first.clone()).unwrap();
-        requests.cancel(second.clone()).unwrap();
-        assert!(matches!(
-            requests.start(second),
-            Err(MailError::SearchCancelled)
-        ));
+    fn cached_search_matches_all_header_fields_and_respects_unread_and_sort() {
+        let header = |uid, sender: &str, address: &str, subject: &str, unread| MailHeader {
+            key: MessageKey {
+                uid_validity: 20,
+                uid,
+            },
+            sender: sender.into(),
+            address: address.into(),
+            subject: subject.into(),
+            sent_at: None,
+            unread,
+            starred: false,
+            has_attachments: false,
+        };
+        let headers = vec![
+            header(20, "İş Ekibi", "", "", false),
+            header(19, "", "is@example.test", "", true),
+            header(18, "", "", "İS Toplantısı", true),
+            header(17, "", "", "Plan", true),
+        ];
+        let request = SearchRequest {
+            query: "is".into(),
+            category: None,
+            unread_only: true,
+            oldest_first: true,
+            cursor: None,
+        };
+        let results = match_cached(headers, &request);
         assert_eq!(
-            in_flight.cancelled.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
+            results
+                .iter()
+                .map(|header| header.key.uid)
+                .collect::<Vec<_>>(),
+            [18, 19]
         );
-        requests.cancel(first.clone()).unwrap();
-        assert_eq!(in_flight.cancelled.try_recv(), Ok(()));
-        assert!(matches!(
-            requests.start(first.clone()),
-            Err(MailError::InvalidSettings)
-        ));
-        drop(in_flight);
-        assert!(requests.0.lock().unwrap().active.is_empty());
     }
 
     #[test]

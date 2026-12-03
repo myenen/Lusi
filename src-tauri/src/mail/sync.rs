@@ -1,6 +1,6 @@
 use super::{
-    database, foreground_imap, imap, notifications, storage, stored_connection,
-    update_unread_badge, AccountId, ImapSessions, Inbox, MailError, MailOperations,
+    database, foreground_imap, imap, notifications, prefetch::InboxPrefetch, storage,
+    stored_connection, update_unread_badge, AccountId, Inbox, MailError, MailOperations,
 };
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -80,7 +80,7 @@ pub(crate) async fn watch_for_wake(app: AppHandle) {
         sleep(WAKE_SAMPLE_INTERVAL).await;
         let now = SystemTime::now();
         if missed_wake_sample(last_sample, now) {
-            app.state::<ImapSessions>().clear();
+            super::clear_imap_sessions(&app);
             app.state::<InboxSync>().request_refresh();
         }
         last_sample = now;
@@ -92,24 +92,32 @@ fn missed_wake_sample(previous: SystemTime, now: SystemTime) -> bool {
         .is_ok_and(|elapsed| elapsed >= WAKE_SAMPLE_INTERVAL * 2)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefreshMode {
+    Manual,
+    Startup,
+    Background,
+}
+
 pub(super) async fn refresh(
     app: &AppHandle,
     account_id: AccountId,
-    background: bool,
+    mode: RefreshMode,
 ) -> Result<Inbox, MailError> {
     let operations = app.state::<MailOperations>();
     let worker = app.state::<InboxSync>();
-    let guard = if background {
+    let separate_session = mode != RefreshMode::Manual;
+    let guard = if separate_session {
         None
     } else {
         Some(operations.mailbox.lock().await)
     };
     let revision = worker.snapshot_revision();
-    if background && !database(app, move |db, _| storage::is_active(db, account_id)).await? {
+    if separate_session && !database(app, move |db, _| storage::is_active(db, account_id)).await? {
         return Err(MailError::NoAccount);
     }
     let cached = database(app, move |db, _| storage::snapshot_for(db, account_id)).await?;
-    let (cursor, headers, unread) = if background {
+    let (cursor, headers, unread) = if separate_session {
         let (account, auth) = stored_connection(app, account_id).await?;
         imap::sync_inbox(&account, &auth, &cached.headers).await?
     } else {
@@ -121,17 +129,14 @@ pub(super) async fn refresh(
     // Background IMAP runs independently. Serialize only the commit and discard a
     // snapshot if a foreground update could have changed its headers or unread count.
     let _operation = match guard {
-        Some(guard) => {
-            worker.invalidate_snapshot();
-            guard
-        }
+        Some(guard) => guard,
         None => {
             let guard = operations.mailbox.lock().await;
             if !database(app, move |db, _| storage::is_active(db, account_id)).await? {
                 return Err(MailError::NoAccount);
             }
             if !worker.can_commit_snapshot(revision) {
-                return Ok(cached);
+                return database(app, move |db, _| storage::snapshot_for(db, account_id)).await;
             }
             guard
         }
@@ -142,19 +147,23 @@ pub(super) async fn refresh(
         Ok((headers, newly_unread))
     })
     .await?;
+    worker.invalidate_snapshot();
     let inbox = Inbox { headers, ..cached };
     if let Some(count) = unread {
         update_unread_badge(app, Some((account_id, count))).await;
     }
-    if (background || !newly_unread.is_empty())
-        && database(app, move |db, _| storage::is_active(db, account_id))
-            .await
-            .unwrap_or(false)
+    if database(app, move |db, _| storage::is_active(db, account_id))
+        .await
+        .unwrap_or(false)
     {
-        if background {
+        if mode == RefreshMode::Background {
             let _ = app.emit_to("main", INBOX_CHANGED, &inbox);
         }
-        notifications::deliver(app, account_id, &newly_unread);
+        if !newly_unread.is_empty() {
+            notifications::deliver(app, account_id, &newly_unread);
+        }
+        app.state::<InboxPrefetch>()
+            .request(account_id, &inbox.headers);
     }
     Ok(inbox)
 }
@@ -187,14 +196,17 @@ pub(crate) async fn run(app: AppHandle) {
                 previous_account = None;
                 // Synchronize whichever account is current, not the one that was waiting.
                 if let Ok(Some(current)) = database(&app, |db, _| storage::active_account_id(db)).await {
-                    failures = u32::from(refresh(&app, current, true).await.is_err());
+                    failures = u32::from(refresh(&app, current, RefreshMode::Background).await.is_err());
                     previous_account = Some(current);
                 }
                 continue;
             }
             _ = wait_until_check(&app, account, failures) => {}
         }
-        failures = if refresh(&app, account, true).await.is_ok() {
+        failures = if refresh(&app, account, RefreshMode::Background)
+            .await
+            .is_ok()
+        {
             0
         } else {
             failures.saturating_add(1)

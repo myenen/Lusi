@@ -62,7 +62,7 @@ pub(super) async fn sync_inbox(
 ) -> Result<(MessageKey, Vec<MailHeader>, Option<u32>), MailError> {
     let (mut session, (cursor, headers)) = timeout(REQUEST_TIMEOUT, async {
         let mut session = authenticate(account, auth).await?;
-        let headers = sync_inbox_headers(&mut session, cached).await?;
+        let headers = sync_folder_headers(&mut session, "INBOX", cached).await?;
         Ok::<_, MailError>((session, headers))
     })
     .await
@@ -77,7 +77,7 @@ pub(super) async fn refresh_inbox(
 ) -> Result<(MessageKey, Vec<MailHeader>, Option<u32>), MailError> {
     let (cursor, headers) = timeout(
         REQUEST_TIMEOUT,
-        sync_inbox_headers(&mut connection.session, cached),
+        sync_folder_headers(&mut connection.session, "INBOX", cached),
     )
     .await
     .map_err(|_| MailError::Timeout)??;
@@ -199,13 +199,15 @@ async fn inbox_unread<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug
 pub(super) async fn folder(
     connection: &mut ImapConnection,
     folder: &str,
+    previous: &[MailHeader],
 ) -> Result<Vec<MailHeader>, MailError> {
     timeout(
         REQUEST_TIMEOUT,
-        fetch_folder(&mut connection.session, folder),
+        sync_folder_headers(&mut connection.session, folder, previous),
     )
     .await
     .map_err(|_| MailError::Timeout)?
+    .map(|(_, headers)| headers)
 }
 
 pub(super) async fn older_messages(
@@ -397,6 +399,31 @@ pub(super) async fn message(
     )
     .await
     .map_err(|_| MailError::Timeout)?
+}
+
+pub(super) async fn open_read_only_inbox(
+    account: &Account,
+    auth: &MailAuth,
+    uid_validity: u32,
+) -> Result<Session<TlsStream<TcpStream>>, MailError> {
+    timeout(REQUEST_TIMEOUT, async {
+        let mut session = authenticate(account, auth).await?;
+        examine_message_folder(&mut session, "INBOX", uid_validity).await?;
+        Ok(session)
+    })
+    .await
+    .map_err(|_| MailError::Timeout)?
+}
+
+pub(super) async fn prefetch_selected_body(
+    session: &mut Session<TlsStream<TcpStream>>,
+    uid: u32,
+    email: &str,
+) -> Result<super::MessageContent, MailError> {
+    timeout(REQUEST_TIMEOUT, fetch_selected_message(session, uid, email))
+        .await
+        .map_err(|_| MailError::Timeout)?
+        .map(|message| message.content)
 }
 
 async fn connection_unread(connection: &mut ImapConnection, folder: &str) -> Option<u32> {
@@ -1053,18 +1080,17 @@ async fn fetch_folder<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug
     fetch_headers(session, folder, uid_validity, start, mailbox.exists, None).await
 }
 
-async fn sync_inbox_headers<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(
+async fn sync_folder_headers<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(
     session: &mut Session<T>,
+    folder: &str,
     previous: &[MailHeader],
 ) -> Result<(MessageKey, Vec<MailHeader>), MailError> {
-    let mailbox = session
-        .examine("INBOX")
-        .await
-        .map_err(|_| MailError::Inbox)?;
+    let folder_error = || list_error(folder);
+    let mailbox = session.examine(folder).await.map_err(|_| folder_error())?;
     let uid_validity = mailbox
         .uid_validity
         .filter(|uid| *uid > 0)
-        .ok_or(MailError::Inbox)?;
+        .ok_or(folder_error())?;
     let cursor = |headers: &[MailHeader]| MessageKey {
         uid_validity,
         uid: mailbox
@@ -1085,11 +1111,11 @@ async fn sync_inbox_headers<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt:
     let expected = (mailbox.exists - start + 1) as usize;
     if known.is_empty() {
         let headers =
-            fetch_headers(session, "INBOX", uid_validity, start, mailbox.exists, None).await?;
+            fetch_headers(session, folder, uid_validity, start, mailbox.exists, None).await?;
         return if headers.len() == expected {
             Ok((cursor(&headers), headers))
         } else {
-            Err(MailError::Inbox)
+            Err(folder_error())
         };
     }
 
@@ -1099,9 +1125,9 @@ async fn sync_inbox_headers<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt:
         let mut flags = session
             .fetch(format!("{start}:{}", mailbox.exists), "(UID FLAGS)")
             .await
-            .map_err(|_| MailError::Inbox)?;
+            .map_err(|_| folder_error())?;
         let mut observed = HashSet::new();
-        while let Some(fetch) = flags.try_next().await.map_err(|_| MailError::Inbox)? {
+        while let Some(fetch) = flags.try_next().await.map_err(|_| folder_error())? {
             if !(start..=mailbox.exists).contains(&fetch.message) {
                 continue;
             }
@@ -1112,7 +1138,7 @@ async fn sync_inbox_headers<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt:
                 continue;
             }
             if observed.len() > WINDOW_SIZE as usize {
-                return Err(MailError::Inbox);
+                return Err(folder_error());
             }
             if let Some(header) = known.remove(&uid) {
                 let mut header = header.clone();
@@ -1125,7 +1151,7 @@ async fn sync_inbox_headers<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt:
         }
         // A short response can happen during a concurrent expunge. Keep the prior snapshot and retry.
         if observed.len() != expected {
-            return Err(MailError::Inbox);
+            return Err(folder_error());
         }
     }
     if !missing.is_empty() {
@@ -1139,9 +1165,9 @@ async fn sync_inbox_headers<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt:
         let mut fetches = session
             .uid_fetch(selection, HEADER_QUERY)
             .await
-            .map_err(|_| MailError::Inbox)?;
+            .map_err(|_| folder_error())?;
         let parser = MessageParser::default();
-        while let Some(fetch) = fetches.try_next().await.map_err(|_| MailError::Inbox)? {
+        while let Some(fetch) = fetches.try_next().await.map_err(|_| folder_error())? {
             if let Some(uid) = fetch
                 .uid
                 .filter(|uid| fetch.header().is_some() && missing.remove(uid))
@@ -1154,7 +1180,7 @@ async fn sync_inbox_headers<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt:
             }
         }
         if !missing.is_empty() {
-            return Err(MailError::Inbox);
+            return Err(folder_error());
         }
     }
     headers.sort_unstable_by_key(|header| std::cmp::Reverse(header.key.uid));
@@ -1337,24 +1363,41 @@ async fn fetch_message<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debu
     key: MessageKey,
     email: &str,
 ) -> Result<OpenedMessage, MailError> {
+    examine_message_folder(session, folder, key.uid_validity).await?;
+    fetch_selected_message(session, key.uid, email).await
+}
+
+async fn examine_message_folder<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(
+    session: &mut Session<T>,
+    folder: &str,
+    uid_validity: u32,
+) -> Result<(), MailError> {
     let mailbox = session
         .examine(folder)
         .await
         .map_err(|_| MailError::Folder)?;
-    if mailbox.uid_validity != Some(key.uid_validity) {
+    if mailbox.uid_validity != Some(uid_validity) {
         return Err(MailError::MailboxChanged);
     }
-    let mut raw = fetch_raw_message(session, key.uid, BODY_QUERY, FAST_BODY_LIMIT).await?;
+    Ok(())
+}
+
+async fn fetch_selected_message<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug>(
+    session: &mut Session<T>,
+    uid: u32,
+    email: &str,
+) -> Result<OpenedMessage, MailError> {
+    let mut raw = fetch_raw_message(session, uid, BODY_QUERY, FAST_BODY_LIMIT).await?;
     let mut selected = None;
     if raw.truncated {
         if let Some(parts) = raw.parts.take() {
             selected = parts
-                .fetch(session, key.uid)
+                .fetch(session, uid)
                 .await?
                 .filter(|(body, html)| body.is_some() || html.is_some());
         }
         if selected.is_none() {
-            raw = fetch_raw_message(session, key.uid, FULL_BODY_QUERY, BODY_LIMIT).await?;
+            raw = fetch_raw_message(session, uid, FULL_BODY_QUERY, BODY_LIMIT).await?;
         }
     }
     let started = Instant::now();
@@ -1662,13 +1705,13 @@ mod tests {
                     address: "known@example.test".into(), subject: "Cached subject".into(),
                     sent_at: None, unread: true, starred: false, has_attachments: true,
                 };
-                let (cursor, updated) = sync_inbox_headers(&mut session, &[header(18), header(17)]).await.unwrap();
+                let (cursor, updated) = sync_folder_headers(&mut session, "INBOX", &[header(18), header(17)]).await.unwrap();
                 assert_eq!(cursor, MessageKey { uid_validity: 20, uid: 23 });
                 assert_eq!(updated.iter().map(|header| header.key.uid).collect::<Vec<_>>(), vec![23, 17]);
                 assert_eq!(updated[0].subject, "New message");
                 assert_eq!(updated[1].subject, "Cached subject");
                 assert!(!updated[1].unread && updated[1].starred && updated[1].has_attachments);
-                let (_, reset) = sync_inbox_headers(&mut session, &updated).await.unwrap();
+                let (_, reset) = sync_folder_headers(&mut session, "INBOX", &updated).await.unwrap();
                 assert_eq!(reset[0].key, MessageKey { uid_validity: 21, uid: 17 });
                 assert_eq!(reset[0].subject, "New message");
                 fixture.await.unwrap();
@@ -1764,6 +1807,37 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn fetches_multiple_inbox_bodies_in_one_read_only_selection() {
+        timeout(Duration::from_secs(5), async {
+            let (client, server) = duplex(4096);
+            let fixture = tokio::spawn(async move {
+                let mut server = BufReader::new(server);
+                exchange(&mut server, r#"LOGIN "mail@example.test" "fixture-only""#, "").await;
+                exchange(&mut server, r#"EXAMINE "INBOX""#, "* 2 EXISTS\r\n* OK [UIDVALIDITY 20] stable\r\n").await;
+                for (index, uid) in [(2, 42), (1, 39)] {
+                    let raw = format!("Subject: Sample\r\n\r\nBody {uid}\r\n");
+                    exchange(
+                        &mut server,
+                        &format!("UID FETCH {uid} {BODY_QUERY}"),
+                        &format!("* {index} FETCH (UID {uid} FLAGS () RFC822.SIZE {size} BODY[]<0> {{{size}}}\r\n{raw})\r\n", size = raw.len()),
+                    ).await;
+                }
+                let mut next_command = String::new();
+                assert_eq!(server.read_line(&mut next_command).await.unwrap(), 0);
+            });
+            let mut session = Client::new(client).login("mail@example.test", "fixture-only").await.unwrap();
+            examine_message_folder(&mut session, "INBOX", 20).await.unwrap();
+            for uid in [42, 39] {
+                let message = fetch_selected_message(&mut session, uid, "mail@example.test").await.unwrap();
+                assert!(!message.seen);
+                assert_eq!(message.content.body.as_deref().unwrap().trim(), format!("Body {uid}"));
+            }
+            drop(session);
+            fixture.await.unwrap();
+        }).await.unwrap();
     }
 
     #[tokio::test]

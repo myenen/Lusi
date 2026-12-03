@@ -150,7 +150,8 @@ export const connectImapAccount = (account: ImapAccount, outgoing: SmtpSettings,
 
 export const connectGmailAccount = (email: string, reconnectAccountId?: number) =>
   invoke<ConnectedInbox>('connect_gmail_account', { email, ...(reconnectAccountId !== undefined && { reconnectAccountId }) });
-export const refreshConnectedInbox = (accountId: number) => invoke<ConnectedInbox>('refresh_connected_inbox', { accountId });
+export const refreshConnectedInbox = (accountId: number, startup = false) =>
+  invoke<ConnectedInbox>('refresh_connected_inbox', { accountId, ...(startup && { startup }) });
 export const onInboxSync = (handler: (inbox: ConnectedInbox) => void) =>
   listen<ConnectedInbox>('mail:inbox-changed', ({ payload }) => handler(payload), { target: 'main' });
 export interface NotificationOpen {
@@ -163,16 +164,26 @@ export const onNotificationReady = (handler: () => void) =>
   listen('mail:notification-ready', handler, { target: 'main' });
 export const takeNotificationOpen = () => invoke<NotificationOpen | null>('take_notification_open');
 export const listConnectedFolders = (accountId: number) => invoke<MailFolder[]>('list_connected_folders', { accountId });
-export const readConnectedFolder = (accountId: number, folder: string) => invoke<ImapHeader[]>('read_connected_folder', { accountId, folder });
+export const loadCachedFolders = (accountId: number) => invoke<MailFolder[] | null>('load_cached_folders', { accountId });
+export const loadCachedFolder = (accountId: number, folder: string) =>
+  invoke<ImapHeader[] | null>('load_cached_folder', { accountId, folder });
+export const readConnectedFolder = (accountId: number, folder: string, readId?: string) =>
+  invoke<ImapHeader[]>('read_connected_folder', { accountId, folder, ...(readId && { readId }) });
 export const readOlderConnectedMessages = (accountId: number, folder: string, before: MessageKey) =>
   invoke<OlderMessages>('read_older_connected_messages', { accountId, folder, before });
 export const searchConnectedMessages = (accountId: number, folder: string, request: MessageSearchRequest, searchId: string) =>
   invoke<MessageSearchPage>('search_connected_messages', { accountId, folder, request, searchId });
+export const searchCachedMessages = (accountId: number, folder: string, request: MessageSearchRequest) =>
+  invoke<ImapHeader[]>('search_cached_messages', { accountId, folder, request });
 export const cancelConnectedSearch = (searchId: string) =>
   invoke<void>('cancel_connected_search', { searchId });
+export const newMailRequestId = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
 export const readConnectedMessage = (accountId: number, folder: string, key: MessageKey, unread: boolean,
-  onSummary: (summary: MessageSummary | null) => void) =>
-  invoke<OpenedMessage>('read_connected_message', { accountId, folder, key, unread, onSummary: new Channel(onSummary) });
+  readId: string, onSummary: (summary: MessageSummary | null) => void) =>
+  invoke<OpenedMessage>('read_connected_message', { accountId, folder, key, unread, readId, onSummary: new Channel(onSummary) });
+export const cancelConnectedRead = (readId: string) =>
+  invoke<void>('cancel_connected_read', { readId });
 export const markOpenedMessageSeen = (accountId: number, folder: string, key: MessageKey) =>
   invoke<void>('update_connected_message', { accountId, folder, key, action: 'read', markOpened: true });
 export interface ConversationEntry {

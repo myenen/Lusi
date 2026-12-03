@@ -111,6 +111,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> SessionCache<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mail::requests::RequestRegistry;
     use async_imap::Client;
     use tokio::{
         io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
@@ -222,21 +223,28 @@ mod tests {
                 let mut fixtures = Vec::new();
                 let email = "first@example.test";
                 let (started, running) = tokio::sync::oneshot::channel();
-                {
-                    let read = cache.run(
-                        1,
-                        None,
-                        async || fixture(&mut fixtures, email, &[]).await,
-                        async |_| {
-                            started.send(()).unwrap();
-                            std::future::pending::<Result<(), MailError>>().await
-                        },
-                    );
-                    tokio::select! {
-                        _ = read => panic!("the read should still be in flight"),
-                        result = running => result.unwrap(),
+                let requests = RequestRegistry::default();
+                let id = "a".repeat(32);
+                let mut ticket = requests.start(id.clone()).unwrap().unwrap();
+                let (result, ()) = tokio::join!(
+                    async {
+                        let read = cache.run(
+                            1,
+                            None,
+                            async || fixture(&mut fixtures, email, &[]).await,
+                            async |_| {
+                                started.send(()).unwrap();
+                                std::future::pending::<Result<(), MailError>>().await
+                            },
+                        );
+                        ticket.run(read, MailError::ReadCancelled).await
+                    },
+                    async {
+                        running.await.unwrap();
+                        requests.cancel(id).unwrap();
                     }
-                }
+                );
+                assert_eq!(result, Err(MailError::ReadCancelled));
                 assert!(cache.slot.try_lock().unwrap().is_none());
                 let address = cache
                     .run(

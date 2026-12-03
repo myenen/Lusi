@@ -172,7 +172,7 @@ describe('account setup', () => {
     expect(sidebar.getByText(inbox.email)).toBeTruthy();
     expect(sidebar.getByRole<HTMLButtonElement>('button', { name: 'Compose' }).disabled).toBe(true);
     expect(list.getByRole('button', { name: 'Select messages' })).toBeTruthy();
-    expect(invoke).not.toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key, unread: true, onSummary: expect.anything() }, undefined);
+    expect(invoke).not.toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key, unread: true, readId: expect.stringMatching(/^[a-f0-9]{32}$/), onSummary: expect.anything() }, undefined);
     fireEvent.change(list.getByRole('searchbox'), { target: { value: 'unrelated' } });
     expect(list.queryByRole('button', { name: /Real inbox example/ })).toBeNull();
     fireEvent.change(list.getByRole('searchbox'), { target: { value: 'sample sender' } });
@@ -181,7 +181,7 @@ describe('account setup', () => {
     expect(await screen.findByText(/Hello\./)).toBeTruthy();
     expect(screen.queryByRole('img')).toBeNull();
     expect(reader.getByRole<HTMLButtonElement>('button', { name: 'Archive message' }).disabled).toBe(true);
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key, unread: true, onSummary: expect.anything() }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key, unread: true, readId: expect.stringMatching(/^[a-f0-9]{32}$/), onSummary: expect.anything() }, undefined);
     fireEvent.keyDown(window, { key: 'n', metaKey: true });
     expect(screen.queryByRole('dialog')).toBeNull();
     const settings = within(openSettings());
@@ -330,7 +330,7 @@ const fixtureHeader = { key: fixtureKey, sender: 'Sample sender', address: 'send
 
 function mockMailbox() {
   const invoke = vi.fn(async (command: string, args: {
-    folder?: string; accountId?: number; onSummary?: { onmessage: (summary: MessageSummary) => void }; request?: MessageSearchRequest; searchId?: string; event?: string; handler?: number;
+    folder?: string; accountId?: number; onSummary?: { onmessage: (summary: MessageSummary) => void }; readId?: string; key?: { uid: number }; request?: MessageSearchRequest; searchId?: string; event?: string; handler?: number;
   }): Promise<unknown> => {
     switch (command) {
       case 'load_ui_preferences':
@@ -347,6 +347,9 @@ function mockMailbox() {
           { id: 'INBOX.Trash', name: 'INBOX.Trash', kind: 'trash' },
           { id: 'INBOX.İş', name: 'INBOX.İş', kind: 'custom' },
         ];
+      case 'load_cached_folders':
+      case 'load_cached_folder': return null;
+      case 'search_cached_messages': return [];
       case 'read_connected_folder': return [{ ...fixtureHeader, subject: args.folder === 'INBOX.Outgoing' ? 'Sent message' : 'Archived message' }];
       case 'read_connected_message': return {
         body: args.folder === 'INBOX.Outgoing' ? 'Sent body' : 'Inbox body',
@@ -388,6 +391,133 @@ function mockMailEvents(invoke: ReturnType<typeof mockMailbox>) {
 }
 
 describe('connected mailbox', () => {
+  it('shows SQLite search results before the server returns and merges by UID and generation', async () => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    const cached = { ...fixtureHeader, key: { uid: 16, uidValidity: 20 }, subject: 'Proje yerel' };
+    let finish: ((result: { headers: typeof fixtureHeader[]; nextCursor: null }) => void) | undefined;
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'search_cached_messages') return [cached];
+      if (command === 'search_connected_messages') return new Promise((resolve) => { finish = resolve; });
+      return fallback(command, args);
+    });
+    render(<App />);
+    fireEvent.change(await screen.findByRole('searchbox'), { target: { value: 'Proje' } });
+    expect(await screen.findByRole('button', { name: /Proje yerel/ })).toBeTruthy();
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    await act(async () => finish?.({ headers: [
+      { ...cached, subject: 'Proje güncel' }, { ...fixtureHeader, subject: 'Proje sunucudan' },
+    ], nextCursor: null }));
+    expect(await screen.findByRole('button', { name: /Proje güncel/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Proje sunucudan/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Proje yerel/ })).toBeNull();
+  });
+
+  it('keeps a bounded number of mounted rows and focuses a row beyond the window', async () => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    const headers = Array.from({ length: 150 }, (_, index) => ({
+      ...fixtureHeader, key: { ...fixtureKey, uid: 200 - index }, subject: `Large message ${index}`,
+    }));
+    invoke.mockImplementation(async (command, args) => command === 'load_connected_inbox' || command === 'refresh_connected_inbox'
+      ? { accountId: 1, email: 'mail@example.test', headers, canSend: true }
+      : fallback(command, args));
+    render(<App />);
+    const visible = await screen.findAllByRole('button', { name: /Large message/ });
+    expect(visible.length).toBeLessThan(30);
+    const last = visible.at(-1)!;
+    act(() => last.focus());
+    fireEvent.keyDown(last, { key: 'ArrowDown' });
+    const next = screen.getByRole('button', { name: new RegExp(`Large message ${visible.length}sender`) });
+    expect(document.activeElement).toBe(next);
+    fireEvent.keyDown(next, { key: 'ArrowDown', shiftKey: true });
+    expect(screen.getByText('2 selected')).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole('checkbox', { name: new RegExp(`Large message ${visible.length + 1}$`), checked: true }));
+  });
+
+  it('restores the selected message, scroll offset and older pages when returning to a folder', async () => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    const older = { ...fixtureHeader, key: { ...fixtureKey, uid: 12 }, subject: 'Earlier saved message' };
+    invoke.mockImplementation(async (command, args) => command === 'read_older_connected_messages'
+      ? { headers: [older], nextBefore: null }
+      : fallback(command, args));
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Load older messages' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Earlier saved message/ }));
+    const viewport = () => screen.getByRole('group', { name: 'Messages' });
+    fireEvent.scroll(viewport(), { target: { scrollTop: 380 } });
+    const nav = within(screen.getByRole('navigation', { name: 'Mail folders' }));
+    fireEvent.click(await nav.findByRole('button', { name: 'Sent' }));
+    expect(await screen.findByRole('button', { name: /Sent message/ })).toBeTruthy();
+    fireEvent.click(nav.getByRole('button', { name: /^Inbox/ }));
+    expect(await screen.findByRole('heading', { name: 'Earlier saved message' })).toBeTruthy();
+    expect(viewport().scrollTop).toBe(380);
+    expect(invoke.mock.calls.filter(([command]) => command === 'read_older_connected_messages')).toHaveLength(1);
+  });
+
+  it('keeps the last folder and selected message separate for each account', async () => {
+    if (!HTMLElement.prototype.scrollIntoView) {
+      Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() });
+      onTestFinished(() => { Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView'); });
+    }
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    const accounts = [{ id: 1, email: 'mail@example.test' }, { id: 2, email: 'second@example.test' }];
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'list_connected_accounts') return accounts;
+      if (command === 'switch_connected_account') {
+        const account = accounts.find(({ id }) => id === args.accountId)!;
+        return { accountId: account.id, email: account.email, headers: [fixtureHeader], canSend: true };
+      }
+      return fallback(command, args);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sent' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Sent message/ }));
+    expect(await screen.findByText('Sent body')).toBeTruthy();
+    async function switchAccount(email: string) {
+      fireEvent.keyDown(await screen.findByRole('combobox', { name: /Switch account/ }), { key: 'Enter' });
+      fireEvent.keyDown(await screen.findByRole('option', { name: email }), { key: 'Enter' });
+    }
+    await switchAccount(accounts[1].email);
+    expect(await screen.findByRole('heading', { name: 'Inbox' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Sent message' })).toBeNull();
+    await switchAccount(accounts[0].email);
+    expect(await screen.findByRole('heading', { name: 'Sent message' })).toBeTruthy();
+  });
+
+  it('cancels only the previous pending body when another message is opened', async () => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    const second = { ...fixtureHeader, key: { ...fixtureKey, uid: 16 }, subject: 'Next message' };
+    const inbox = { accountId: 1, email: 'mail@example.test', headers: [fixtureHeader, second], canSend: true };
+    let firstRead: string | undefined;
+    let cancelFirst: ((reason: string) => void) | undefined;
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'load_connected_inbox' || command === 'refresh_connected_inbox') return inbox;
+      if (command === 'read_connected_message') {
+        if (args.key?.uid === second.key.uid) return { body: 'Latest selection body', seen: true };
+        firstRead = args.readId;
+        return new Promise((_resolve, reject) => { cancelFirst = reject; });
+      }
+      if (command === 'cancel_connected_read') {
+        if (args.readId === firstRead) cancelFirst?.('readCancelled');
+        return;
+      }
+      return fallback(command, args);
+    });
+    const view = render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /Inbox message/ }));
+    expect(firstRead).toMatch(/^[a-f0-9]{32}$/);
+    fireEvent.click(screen.getByRole('button', { name: /Next message/ }));
+    expect(await screen.findByText('Latest selection body')).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith('cancel_connected_read', { readId: firstRead }, undefined);
+    expect(screen.queryByRole('alert')).toBeNull();
+    view.unmount();
+    expect(invoke.mock.calls.filter(([command]) => command === 'cancel_connected_read')).toHaveLength(1);
+  });
+
   it('shows the initial body while the summary is still pending', async () => {
     const invoke = mockMailbox();
     const fallback = invoke.getMockImplementation()!;
@@ -692,7 +822,7 @@ describe('connected mailbox', () => {
     fireEvent.click(retry);
     fireEvent.click(await screen.findByRole('button', { name: /Older message/ }));
     expect(invoke).toHaveBeenCalledWith('read_older_connected_messages', { accountId: 1, folder: 'INBOX', before: fixtureKey }, undefined);
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key: older.key, unread: true, onSummary: expect.anything() }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key: older.key, unread: true, readId: expect.stringMatching(/^[a-f0-9]{32}$/), onSummary: expect.anything() }, undefined);
     expect(screen.queryByRole('button', { name: 'Load older messages' })).toBeNull();
     await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Refresh messages' })));
     expect(screen.queryByText('Older message')).toBeNull();
@@ -962,7 +1092,7 @@ describe('connected mailbox', () => {
     expect(await screen.findByText('Message archived.')).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith('update_connected_message', { accountId: 1, folder: 'INBOX', key: second.key, action: 'read' }, undefined);
     expect(invoke).toHaveBeenCalledWith('update_connected_message', { accountId: 1, folder: 'INBOX', key: second.key, action: 'archive' }, undefined);
-    expect(invoke).not.toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key: second.key, unread: true, onSummary: expect.anything() }, undefined);
+    expect(invoke).not.toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX', key: second.key, unread: true, readId: expect.stringMatching(/^[a-f0-9]{32}$/), onSummary: expect.anything() }, undefined);
     expect(reader.getByRole('heading', { name: 'Inbox message' })).toBeTruthy();
   });
 
@@ -1006,7 +1136,10 @@ describe('connected mailbox', () => {
     expect(refresh.getAttribute('aria-busy')).toBe('true');
     expect(cached.isConnected).toBe(true);
     expect(invoke.mock.calls.filter(([command]) => command === 'refresh_connected_inbox')).toHaveLength(1);
-    expect(invoke).toHaveBeenCalledWith('refresh_connected_inbox', { accountId: 1 }, undefined);
+    expect(invoke).toHaveBeenCalledWith('refresh_connected_inbox', { accountId: 1, startup: true }, undefined);
+    fireEvent.click(cached);
+    expect(await screen.findByText('Inbox body')).toBeTruthy();
+    expect(refresh.getAttribute('aria-busy')).toBe('true');
     await act(async () => finish?.());
     expect(refresh.getAttribute('aria-busy')).toBe('false');
     expect(cached.isConnected).toBe(fails);
@@ -1054,7 +1187,7 @@ describe('connected mailbox', () => {
     fireEvent.click(modal.getByRole('button', { name: 'Continue' }));
     fireEvent.click(await modal.findByRole('button', { name: 'Sign in with Google' }));
     fireEvent.click(await screen.findByRole('button', { name: /Second inbox message/ }));
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 2, folder: 'INBOX', key: fixtureKey, unread: true, onSummary: expect.anything() }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 2, folder: 'INBOX', key: fixtureKey, unread: true, readId: expect.stringMatching(/^[a-f0-9]{32}$/), onSummary: expect.anything() }, undefined);
     expect(screen.queryByRole('dialog', { name: 'Add account' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Compose' }));
@@ -1363,7 +1496,7 @@ describe('connected mailbox', () => {
     earlier.open = true;
     fireEvent(earlier, new Event('toggle'));
     await within(earlier).findByText('Sent body');
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX.Outgoing', key: sentKey, unread: false, onSummary: expect.anything() }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX.Outgoing', key: sentKey, unread: false, readId: expect.stringMatching(/^[a-f0-9]{32}$/), onSummary: expect.anything() }, undefined);
     fireEvent.click(within(earlier).getByRole('button', { name: 'Reply' }));
     const composer = within(screen.getByRole('dialog', { name: 'Reply' }));
     expect(composer.getByLabelText<HTMLInputElement>('Subject').value).toBe('Re: Earlier reply');
@@ -1541,14 +1674,18 @@ describe('connected mailbox', () => {
 
     fireEvent.drop(body, { dataTransfer: { files: [graphic] } });
     expect(await composer.findByRole('img', { name: 'chart' })).toBeTruthy();
-    fireEvent.click(composer.getByRole('button', { name: 'HTML' }));
+    const htmlMode = composer.getByRole<HTMLButtonElement>('button', { name: 'HTML' });
+    await vi.waitFor(() => expect(htmlMode.disabled).toBe(false));
+    fireEvent.click(htmlMode);
     const source = composer.getByRole<HTMLTextAreaElement>('textbox', { name: 'HTML source' });
     source.setSelectionRange(source.value.length, source.value.length);
     fireEvent.paste(source, {
       clipboardData: { files: [], items: [{ kind: 'file', getAsFile: () => screenshot }] },
     });
     await vi.waitFor(() => expect(source.value).toContain('alt="screenshot"'));
-    fireEvent.click(composer.getByRole('button', { name: 'Rich text' }));
+    const richMode = composer.getByRole<HTMLButtonElement>('button', { name: 'Rich text' });
+    await vi.waitFor(() => expect(richMode.disabled).toBe(false));
+    fireEvent.click(richMode);
     const picture = composer.getByRole('img', { name: 'screenshot' });
     Object.defineProperty(picture, 'naturalWidth', { value: 200 });
     fireEvent.click(picture);
@@ -1601,8 +1738,8 @@ describe('connected mailbox', () => {
     fireEvent.click(nav.getByRole('button', { name: 'Sent' }));
     fireEvent.click(await screen.findByRole('button', { name: /Sent message/ }));
     expect(await screen.findByText('Sent body')).toBeTruthy();
-    expect(invoke).toHaveBeenCalledWith('read_connected_folder', { accountId: 1, folder: 'INBOX.Outgoing' }, undefined);
-    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX.Outgoing', key: fixtureKey, unread: true, onSummary: expect.anything() }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_folder', { accountId: 1, folder: 'INBOX.Outgoing', readId: expect.any(String) }, undefined);
+    expect(invoke).toHaveBeenCalledWith('read_connected_message', { accountId: 1, folder: 'INBOX.Outgoing', key: fixtureKey, unread: true, readId: expect.stringMatching(/^[a-f0-9]{32}$/), onSummary: expect.anything() }, undefined);
     expect(screen.queryByText('Inbox body')).toBeNull();
     fireEvent.click(nav.getByRole('button', { name: /^Inbox/ }));
     expect(screen.getByRole('button', { name: /Inbox message/ })).toBeTruthy();
@@ -1634,11 +1771,62 @@ describe('connected mailbox', () => {
     render(<App />);
     const nav = within(await screen.findByRole('navigation', { name: 'Mail folders' }));
     fireEvent.click(await nav.findByRole('button', { name: 'Sent' }));
+    await vi.waitFor(() => expect(finishSent).toBeDefined());
     fireEvent.click(nav.getByRole('button', { name: 'Archive' }));
     expect(await screen.findByRole('button', { name: /Archived message/ })).toBeTruthy();
     await act(async () => finishSent?.([{ ...fixtureHeader, subject: 'Late sent message' }]));
     expect(screen.queryByRole('button', { name: /Late sent message/ })).toBeNull();
     expect(screen.getByRole('button', { name: /Archived message/ })).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith('cancel_connected_read', { readId: expect.any(String) }, undefined);
+  });
+
+  it('shows cached folder rows during refresh and keeps them available on connection failure', async () => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    const cached = { ...fixtureHeader, subject: 'Cached sent message' };
+    const fresh = { ...fixtureHeader, key: { ...fixtureKey, uid: 21 }, subject: 'New sent message' };
+    let finish: ((headers: typeof fixtureHeader[]) => void) | undefined;
+    let fail: ((error: string) => void) | undefined;
+    invoke.mockImplementation(async (command, args) => {
+      if (args.folder === 'INBOX.Outgoing') {
+        if (command === 'load_cached_folder') return [cached];
+        if (command === 'read_connected_folder') {
+          return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+        }
+      }
+      return fallback(command, args);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sent' }));
+    const row = await screen.findByRole('button', { name: /Cached sent message/ });
+    fireEvent.click(row);
+    expect(await screen.findByText('Sent body')).toBeTruthy();
+    await act(async () => fail?.('network'));
+    expect(row.isConnected).toBe(true);
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    fail = undefined;
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh messages' }));
+    await vi.waitFor(() => expect(fail).toBeDefined());
+    expect(row.isConnected).toBe(true);
+    await act(async () => finish?.([fresh]));
+    expect(await screen.findByRole('button', { name: /New sent message/ })).toBeTruthy();
+    expect(row.isConnected).toBe(false);
+  });
+
+  it('opens cached folders on an offline startup using the persisted directory', async () => {
+    const invoke = mockMailbox();
+    const fallback = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'load_cached_folders') return [{ id: 'INBOX.Outgoing', name: 'Saved Sent', kind: 'sent' }];
+      if (command === 'list_connected_folders' || command === 'refresh_connected_inbox' || command === 'read_connected_folder') throw 'network';
+      if (command === 'load_cached_folder' && args.folder === 'INBOX.Outgoing') return [{ ...fixtureHeader, subject: 'Offline sent message' }];
+      return fallback(command, args);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sent' }));
+    const list = within(screen.getByRole('region', { name: 'Messages' }));
+    expect(await list.findByRole('button', { name: /Offline sent message/ })).toBeTruthy();
+    expect(await list.findByRole('alert')).toBeTruthy();
   });
 
   it('keeps the folder navigation available when the sidebar is collapsed', async () => {

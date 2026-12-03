@@ -1,18 +1,21 @@
 import { useRef, useState } from 'react';
 import { readOlderConnectedMessages, type ImapHeader, type MessageKey } from '../accounts/imap-api';
 
-interface Pages {
+export interface SavedMessagePages {
   folder?: string;
   headers: ImapHeader[];
   nextBefore?: MessageKey | null;
+}
+
+interface Pages extends SavedMessagePages {
   loading: boolean;
   error?: unknown;
 }
 
 const emptyPages: Pages = { headers: [], loading: false };
 
-export function useOlderMessages(accountId: number, folder: string, firstBefore?: MessageKey) {
-  const [pages, setPages] = useState(emptyPages);
+export function useOlderMessages(accountId: number, folder: string, firstBefore?: MessageKey, initial?: SavedMessagePages) {
+  const [pages, setPages] = useState<Pages>(() => initial ? { ...initial, loading: false } : emptyPages);
   const request = useRef<{ active: boolean; folder: string; patches: ((headers: ImapHeader[]) => ImapHeader[])[] } | undefined>(undefined);
   const nextBefore = pages.nextBefore === undefined ? firstBefore : pages.nextBefore;
 
@@ -22,6 +25,12 @@ export function useOlderMessages(accountId: number, folder: string, firstBefore?
       request.current = undefined;
     }
     setPages((current) => !source || current.folder === source ? emptyPages : current);
+  }
+
+  function restore(saved?: SavedMessagePages) {
+    if (request.current) request.current.active = false;
+    request.current = undefined;
+    setPages(saved ? { ...saved, loading: false } : emptyPages);
   }
 
   async function load() {
@@ -54,6 +63,6 @@ export function useOlderMessages(accountId: number, folder: string, firstBefore?
   return {
     ...pages,
     cursor: nextBefore && nextBefore.uid > 1 ? nextBefore : undefined,
-    load, patch, reset,
+    load, patch, reset, restore,
   };
 }

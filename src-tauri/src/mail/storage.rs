@@ -1,12 +1,13 @@
 use super::{
     credentials, gmail, smtp::SmtpSettings, Account, AccountId, ConnectedAccount, Inbox, MailError,
-    MailHeader, MessageAction, MessageContent, MessageKey,
+    MailFolder, MailHeader, MessageAction, MessageContent, MessageKey,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{borrow::Borrow, fs, path::Path, time::Duration};
 use zeroize::Zeroizing;
 
 const CACHED_MESSAGES_PER_ACCOUNT: u32 = 256;
+const CACHED_FOLDERS_PER_ACCOUNT: u32 = 32;
 
 pub fn open(path: &Path) -> Result<Connection, MailError> {
     let directory = path.parent().ok_or(MailError::Storage)?;
@@ -39,7 +40,7 @@ pub fn open(path: &Path) -> Result<Connection, MailError> {
 fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     let read_version =
         |db: &Connection| db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0));
-    if read_version(db)? == 16 {
+    if read_version(db)? == 17 {
         return Ok(());
     }
     let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -55,7 +56,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             );
         ",
         )?,
-        1..=16 => {}
+        1..=17 => {}
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if version < 2 {
@@ -144,6 +145,9 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     }
     if version < 16 {
         transaction.execute_batch(include_str!("migration-16.sql"))?;
+    }
+    if version < 17 {
+        transaction.execute_batch(include_str!("migration-17.sql"))?;
     }
     transaction.commit()
 }
@@ -398,7 +402,6 @@ pub(super) fn outgoing_connection(
     Ok((email, settings, password))
 }
 
-#[cfg(test)]
 fn contains_message(db: &Connection, id: AccountId, key: MessageKey) -> Result<bool, MailError> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM inbox_headers WHERE account_id = ? AND uid_validity = ? AND uid = ?)",
@@ -415,13 +418,52 @@ pub(super) fn apply_cached_action(
     key: MessageKey,
     action: MessageAction,
 ) -> Result<(), MailError> {
+    apply_cached_actions(db, id, folder, &[key], action)
+}
+
+pub(super) fn apply_cached_actions(
+    db: &Connection,
+    id: AccountId,
+    folder: &str,
+    keys: &[MessageKey],
+    action: MessageAction,
+) -> Result<(), MailError> {
     if matches!(
         action,
         MessageAction::Archive | MessageAction::Trash | MessageAction::Restore
     ) {
-        remove_cached_message(db, id, folder, key)?;
+        for &key in keys {
+            remove_cached_message(db, id, folder, key)?;
+        }
     }
     if !folder.eq_ignore_ascii_case("INBOX") {
+        if let Some(mut headers) = cached_folder(db, id, folder)? {
+            let mut changed = false;
+            headers.retain_mut(|header| {
+                if !keys.contains(&header.key) {
+                    return true;
+                }
+                changed = true;
+                match action {
+                    MessageAction::Read => header.unread = false,
+                    MessageAction::Unread => header.unread = true,
+                    MessageAction::Star => header.starred = true,
+                    MessageAction::Unstar => header.starred = false,
+                    MessageAction::Archive | MessageAction::Trash | MessageAction::Restore => {
+                        return false
+                    }
+                }
+                true
+            });
+            if changed {
+                let payload = serde_json::to_vec(&headers).map_err(|_| MailError::Storage)?;
+                db.execute(
+                    "UPDATE folder_snapshots SET headers = ? WHERE account_id = ? AND folder = ?",
+                    params![payload, id, folder],
+                )
+                .map_err(|_| MailError::Storage)?;
+            }
+        }
         return Ok(());
     }
     let statement = match action {
@@ -433,12 +475,85 @@ pub(super) fn apply_cached_action(
             "DELETE FROM inbox_headers"
         }
     };
+    let mut statement = db
+        .prepare(&format!(
+            "{statement} WHERE account_id = ? AND uid_validity = ? AND uid = ?"
+        ))
+        .map_err(|_| MailError::Storage)?;
+    for key in keys {
+        statement
+            .execute(params![id, key.uid_validity, key.uid])
+            .map_err(|_| MailError::Storage)?;
+    }
+    Ok(())
+}
+
+pub(super) fn cached_folder(
+    db: &Connection,
+    id: AccountId,
+    folder: &str,
+) -> Result<Option<Vec<MailHeader>>, MailError> {
+    let payload: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT headers FROM folder_snapshots WHERE account_id = ? AND folder = ?",
+            params![id, folder],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| MailError::Storage)?;
+    Ok(payload.and_then(|payload| serde_json::from_slice(&payload).ok()))
+}
+
+pub(super) fn cached_folder_directory(
+    db: &Connection,
+    id: AccountId,
+) -> Result<Option<Vec<MailFolder>>, MailError> {
+    let payload: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT folders FROM folder_directories WHERE account_id = ?",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| MailError::Storage)?;
+    Ok(payload.and_then(|payload| serde_json::from_slice(&payload).ok()))
+}
+
+pub(super) fn save_folder_directory(
+    db: &Connection,
+    id: AccountId,
+    folders: &[MailFolder],
+) -> Result<(), MailError> {
+    let payload = serde_json::to_vec(folders).map_err(|_| MailError::Storage)?;
     db.execute(
-        &format!("{statement} WHERE account_id = ? AND uid_validity = ? AND uid = ?"),
-        params![id, key.uid_validity, key.uid],
+        "INSERT OR REPLACE INTO folder_directories (account_id, folders) VALUES (?, ?)",
+        params![id, payload],
     )
     .map(|_| ())
     .map_err(|_| MailError::Storage)
+}
+
+pub(super) fn save_folder(
+    db: &mut Connection,
+    id: AccountId,
+    folder: &str,
+    headers: &[MailHeader],
+) -> Result<(), MailError> {
+    let payload = serde_json::to_vec(headers).map_err(|_| MailError::Storage)?;
+    let transaction = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| MailError::Storage)?;
+    transaction.execute(
+        "INSERT OR REPLACE INTO folder_snapshots (account_id, folder, headers) VALUES (?, ?, ?)",
+        params![id, folder, payload],
+    ).map_err(|_| MailError::Storage)?;
+    transaction.execute(
+        "DELETE FROM folder_snapshots WHERE rowid IN (
+           SELECT rowid FROM folder_snapshots WHERE account_id = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?
+         )",
+        params![id, CACHED_FOLDERS_PER_ACCOUNT],
+    ).map_err(|_| MailError::Storage)?;
+    transaction.commit().map_err(|_| MailError::Storage)
 }
 
 fn cache_folder(folder: &str) -> &str {
@@ -478,18 +593,55 @@ pub(super) fn save_message(
     let transaction = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| MailError::Storage)?;
-    transaction.execute(
+    write_cached_message(&transaction, id, folder, key, payload)?;
+    transaction.commit().map_err(|_| MailError::Storage)
+}
+
+pub(super) fn needs_inbox_body(
+    db: &Connection,
+    id: AccountId,
+    key: MessageKey,
+) -> Result<bool, MailError> {
+    Ok(is_active(db, id)?
+        && contains_message(db, id, key)?
+        && cached_message(db, id, "INBOX", key)?.is_none())
+}
+
+pub(super) fn save_prefetched_body(
+    db: &mut Connection,
+    id: AccountId,
+    key: MessageKey,
+    payload: &[u8],
+) -> Result<(), MailError> {
+    let transaction = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| MailError::Storage)?;
+    if needs_inbox_body(&transaction, id, key)? {
+        write_cached_message(&transaction, id, "INBOX", key, payload)?;
+    }
+    transaction.commit().map_err(|_| MailError::Storage)
+}
+
+fn write_cached_message(
+    db: &Connection,
+    id: AccountId,
+    folder: &str,
+    key: MessageKey,
+    payload: &[u8],
+) -> Result<(), MailError> {
+    db.execute(
         "INSERT OR REPLACE INTO opened_messages (account_id, folder, uid_validity, uid, content)
          VALUES (?, ?, ?, ?, ?)",
         params![id, cache_folder(folder), key.uid_validity, key.uid, payload],
-    ).map_err(|_| MailError::Storage)?;
-    transaction.execute(
+    )
+    .map_err(|_| MailError::Storage)?;
+    db.execute(
         "DELETE FROM opened_messages WHERE rowid IN (
              SELECT rowid FROM opened_messages WHERE account_id = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?
          )",
         params![id, CACHED_MESSAGES_PER_ACCOUNT],
     ).map_err(|_| MailError::Storage)?;
-    transaction.commit().map_err(|_| MailError::Storage)
+    Ok(())
 }
 
 pub(super) fn remove_cached_message(
@@ -785,6 +937,8 @@ mod tests {
             "INSERT INTO scheduled_mail (account_id, scheduled_at, wake_at, state, subject, recipients, payload) VALUES (?, 100, 100, 'queued', 'Subject', 'to@example.test', x'00')",
             "INSERT INTO pending_sent_copies (account_id, message_id, mime) VALUES (?, '<fixture@example.test>', x'00')",
             "INSERT INTO recent_correspondents VALUES (?, 'from@example.test', 'from@example.test', 'Sender', 1)",
+            "INSERT INTO folder_snapshots VALUES (?, 'Sent', '[]')",
+            "INSERT INTO folder_directories VALUES (?, '[]')",
         ] {
             db.execute(statement, [third]).unwrap();
         }
@@ -817,6 +971,8 @@ mod tests {
             "scheduled_mail",
             "pending_sent_copies",
             "recent_correspondents",
+            "folder_snapshots",
+            "folder_directories",
         ] {
             let remaining: i64 = db
                 .query_row(
@@ -836,11 +992,85 @@ mod tests {
     }
 
     #[test]
+    fn persists_folder_windows_per_account_and_applies_only_matching_message_actions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.sqlite3");
+        let mut db = open(&path).unwrap();
+        let add = |db: &Connection, email| {
+            let (account, _) = super::super::discovery::gmail_servers(email);
+            insert_account(db, &account, None).unwrap()
+        };
+        let first = add(&db, "first@example.test");
+        let second = add(&db, "second@example.test");
+        let key = MessageKey {
+            uid_validity: 21,
+            uid: 7,
+        };
+        let header = MailHeader {
+            key,
+            sender: "Sender".into(),
+            address: "sender@example.test".into(),
+            subject: "Cached message".into(),
+            sent_at: None,
+            unread: true,
+            starred: false,
+            has_attachments: false,
+        };
+        let folder = "INBOX.Arşiv";
+        save_folder_directory(
+            &db,
+            first,
+            &[MailFolder {
+                id: folder.into(),
+                name: folder.into(),
+                kind: super::super::FolderKind::Archive,
+            }],
+        )
+        .unwrap();
+        save_folder(&mut db, first, folder, std::slice::from_ref(&header)).unwrap();
+        save_folder(&mut db, second, folder, &[]).unwrap();
+        drop(db);
+        let mut db = open(&path).unwrap();
+        assert_eq!(
+            cached_folder_directory(&db, first).unwrap().unwrap()[0].id,
+            folder
+        );
+        assert!(cached_folder_directory(&db, second).unwrap().is_none());
+        assert_eq!(
+            cached_folder(&db, first, folder).unwrap().unwrap(),
+            vec![header]
+        );
+        assert_eq!(cached_folder(&db, second, folder).unwrap(), Some(vec![]));
+        assert_eq!(cached_folder(&db, first, "Archive").unwrap(), None);
+        apply_cached_action(&db, first, folder, key, MessageAction::Read).unwrap();
+        apply_cached_action(
+            &db,
+            first,
+            folder,
+            MessageKey {
+                uid_validity: 22,
+                ..key
+            },
+            MessageAction::Trash,
+        )
+        .unwrap();
+        assert!(!cached_folder(&db, first, folder).unwrap().unwrap()[0].unread);
+        apply_cached_action(&db, first, folder, key, MessageAction::Trash).unwrap();
+        assert_eq!(cached_folder(&db, first, folder).unwrap(), Some(vec![]));
+
+        for index in 0..CACHED_FOLDERS_PER_ACCOUNT {
+            save_folder(&mut db, first, &format!("Folder {index}"), &[]).unwrap();
+        }
+        assert_eq!(cached_folder(&db, first, folder).unwrap(), None);
+        assert_eq!(cached_folder(&db, second, folder).unwrap(), Some(vec![]));
+    }
+
+    #[test]
     fn persists_opened_content_across_restarts_and_scopes_it_to_the_mailbox_generation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("mail.sqlite3");
         let mut db = open(&path).unwrap();
-        db.execute_batch("DROP TABLE pending_sent_copies; DROP TABLE recent_correspondents; ALTER TABLE account DROP COLUMN signature_is_html; ALTER TABLE account DROP COLUMN signature; DROP TABLE scheduled_mail; DROP TABLE notification_targets; DROP TABLE inbox_sync_state; DROP TABLE opened_messages; ALTER TABLE account DROP COLUMN inbox_unread; PRAGMA user_version = 7;")
+        db.execute_batch("DROP TABLE folder_directories; DROP TABLE folder_snapshots; DROP TABLE pending_sent_copies; DROP TABLE recent_correspondents; ALTER TABLE account DROP COLUMN signature_is_html; ALTER TABLE account DROP COLUMN signature; DROP TABLE scheduled_mail; DROP TABLE notification_targets; DROP TABLE inbox_sync_state; DROP TABLE opened_messages; ALTER TABLE account DROP COLUMN inbox_unread; PRAGMA user_version = 7;")
             .unwrap();
         let account = |email: &str| Account {
             email: email.into(),
@@ -894,6 +1124,86 @@ mod tests {
         db.execute("DELETE FROM account WHERE id = ?", [first])
             .unwrap();
         assert!(cached_message(&db, first, "INBOX", key).unwrap().is_none());
+    }
+
+    #[test]
+    fn prefetch_only_writes_current_inbox_members_and_keeps_their_unread_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.sqlite3");
+        let mut db = open(&path).unwrap();
+        let account = |email| Account {
+            email: String::from(email),
+            host: "imap.example.test".into(),
+            port: 993,
+            username: None,
+            start_tls: false,
+        };
+        let first = insert_account(&db, &account("first@example.test"), None).unwrap();
+        let second = insert_account(&db, &account("second@example.test"), None).unwrap();
+        let key = MessageKey {
+            uid_validity: 4,
+            uid: 20,
+        };
+        let header = MailHeader {
+            key,
+            sender: "Sender".into(),
+            address: "sender@example.test".into(),
+            subject: "Subject".into(),
+            sent_at: None,
+            unread: true,
+            starred: false,
+            has_attachments: false,
+        };
+        for id in [first, second] {
+            replace_headers(&db, id, std::slice::from_ref(&header)).unwrap();
+        }
+        set_active(&db, first).unwrap();
+        let payload = |body: &str| {
+            serde_json::to_vec(&MessageContent {
+                body: Some(body.into()),
+                body_truncated: false,
+                html: None,
+                attachments: vec![],
+                summary: None,
+                reply: None,
+            })
+            .unwrap()
+        };
+        assert!(needs_inbox_body(&db, first, key).unwrap());
+        save_prefetched_body(&mut db, second, key, &payload("wrong account")).unwrap();
+        assert!(cached_message(&db, second, "INBOX", key).unwrap().is_none());
+        save_prefetched_body(&mut db, first, key, &payload("cached body")).unwrap();
+        assert!(!needs_inbox_body(&db, first, key).unwrap());
+        save_prefetched_body(&mut db, first, key, &payload("duplicate")).unwrap();
+        drop(db);
+        let mut db = open(&path).unwrap();
+        assert_eq!(
+            cached_message(&db, first, "INBOX", key)
+                .unwrap()
+                .unwrap()
+                .body
+                .as_deref(),
+            Some("cached body")
+        );
+        assert!(snapshot_for(&db, first).unwrap().headers[0].unread);
+        apply_cached_action(&db, first, "INBOX", key, MessageAction::Trash).unwrap();
+        save_prefetched_body(&mut db, first, key, &payload("late result")).unwrap();
+        assert!(cached_message(&db, first, "INBOX", key).unwrap().is_none());
+        let new_key = MessageKey {
+            uid_validity: 5,
+            ..key
+        };
+        replace_headers(
+            &db,
+            first,
+            &[MailHeader {
+                key: new_key,
+                ..header
+            }],
+        )
+        .unwrap();
+        assert!(!needs_inbox_body(&db, first, key).unwrap());
+        assert!(needs_inbox_body(&db, first, new_key).unwrap());
     }
 
     #[test]

@@ -1,13 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { cancelConnectedSearch, searchConnectedMessages, type GmailCategory, type ImapHeader, type MessageSearchPage } from '../accounts/imap-api';
+import { cancelConnectedSearch, newMailRequestId, searchCachedMessages, searchConnectedMessages, type GmailCategory, type ImapHeader, type MessageSearchPage } from '../accounts/imap-api';
+import { connectedMessageId } from './connected-mail';
 
 type SearchResult = Partial<MessageSearchPage> & {
   loadingMore?: boolean;
   error?: unknown;
+  serverFailed?: boolean;
+  pending?: boolean;
 };
 
+export function mergeMessageResults(local: ImapHeader[], server: ImapHeader[], oldestFirst: boolean) {
+  const generation = server[0]?.key.uidValidity;
+  const unique = new Map(local.filter(({ key }) => generation === undefined || key.uidValidity === generation)
+    .map((header) => [connectedMessageId(header.key), header]));
+  for (const header of server) unique.set(connectedMessageId(header.key), header);
+  const direction = oldestFirst ? 1 : -1;
+  return [...unique.values()].sort((first, second) => direction * (first.key.uid - second.key.uid));
+}
+
 function beginRequest() {
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const id = newMailRequestId();
   const patches: ((headers: ImapHeader[]) => ImapHeader[])[] = [];
   return { id, patches };
 }
@@ -22,6 +34,7 @@ export function useMessageSearch(
     scope: typeof scope;
     result: SearchResult;
     request?: ReturnType<typeof beginRequest>;
+    localPatches?: ReturnType<typeof beginRequest>['patches'];
   };
   const current = useRef<SearchRun | undefined>(undefined);
   const [state, setState] = useState<{ scope: typeof scope; result: SearchResult }>();
@@ -33,17 +46,27 @@ export function useMessageSearch(
 
   useEffect(() => {
     if (!active) return;
-    const run: SearchRun = { scope, result: {} };
+    const run: SearchRun = { scope, result: { pending: true } };
     current.current = run;
+    if (criteria.query && !criteria.category) {
+      const patches: NonNullable<SearchRun['localPatches']> = [];
+      run.localPatches = patches;
+      void searchCachedMessages(accountId, folder, criteria).then((matches) => {
+        if (current.current !== run || !matches.length) return;
+        const local = patches.reduce((rows, patch) => patch(rows), matches);
+        run.result = { ...run.result, headers: mergeMessageResults(local, run.result.headers ?? [], oldestFirst) };
+        setState({ scope, result: run.result });
+      }).catch(() => {}).finally(() => { run.localPatches = undefined; });
+    }
     const timer = window.setTimeout(async () => {
       const request = run.request = beginRequest();
       try {
         const page = await searchConnectedMessages(accountId, folder, criteria, request.id);
         if (current.current !== run) return;
         const headers = request.patches.reduce((rows, patch) => patch(rows), page.headers);
-        run.result = { ...page, headers };
+        run.result = { ...page, headers: mergeMessageResults(run.result.headers ?? [], headers, oldestFirst) };
       } catch (error) {
-        run.result = { error: error ?? 'unknown' };
+        run.result = { ...run.result, pending: false, error: error ?? 'unknown', serverFailed: true };
       } finally {
         run.request = undefined;
         if (current.current === run) setState({ scope, result: run.result });
@@ -54,7 +77,7 @@ export function useMessageSearch(
       current.current = undefined;
       if (run.request) void cancelConnectedSearch(run.request.id).catch(() => {});
     };
-  }, [scope, accountId, folder, criteria, active]);
+  }, [scope, accountId, folder, criteria, active, oldestFirst]);
 
   async function loadMore() {
     const run = current.current;
@@ -67,7 +90,7 @@ export function useMessageSearch(
       const page = await searchConnectedMessages(accountId, folder, { ...criteria, cursor }, request.id);
       if (current.current !== run) return;
       const newHeaders = request.patches.reduce((rows, patch) => patch(rows), page.headers);
-      run.result = { headers: [...(run.result.headers ?? []), ...newHeaders], nextCursor: page.nextCursor };
+      run.result = { headers: mergeMessageResults(run.result.headers ?? [], newHeaders, oldestFirst), nextCursor: page.nextCursor };
     } catch (error) {
       run.result = { ...run.result, loadingMore: false, error: error ?? 'unknown' };
     } finally {
@@ -80,6 +103,7 @@ export function useMessageSearch(
     const run = current.current;
     if (run?.scope.folder !== source) return;
     run.request?.patches.push(update);
+    run.localPatches?.push(update);
     if (!run.result.headers) return;
     run.result = { ...run.result, headers: update(run.result.headers) };
     setState({ scope: run.scope, result: run.result });
@@ -87,7 +111,7 @@ export function useMessageSearch(
 
   return {
     ...displayed,
-    pending: active && !currentResult,
+    pending: active && (currentResult?.pending ?? !currentResult),
     loadMore, patch,
     retry: () => setAttempt((value) => value + 1),
   };

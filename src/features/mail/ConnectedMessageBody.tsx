@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useState } from 'react';
 import { useLabels } from '../../app/i18n';
-import { imapErrorMessage, markOpenedMessageSeen, readConnectedMessage, type MessageKey, type MessageSummary as Summary, type OpenedMessage } from '../accounts/imap-api';
+import { cancelConnectedRead, imapErrorMessage, markOpenedMessageSeen, newMailRequestId, readConnectedMessage, type MessageKey, type MessageSummary as Summary, type OpenedMessage } from '../accounts/imap-api';
 import { MessageBody } from './MessageBody';
 import { MessageSummary } from './MessageSummary';
 import { MessageAttachments } from './MessageAttachments';
@@ -21,14 +21,17 @@ export function ConnectedMessageBody({ accountId, folder, messageKey: { uidValid
   const [summary, setSummary] = useState<Summary | null>(null);
   const markSeen = useEffectEvent(onSeen);
   const recordOpened = useEffectEvent(onOpened);
-  const loadMessage = useEffectEvent((key: MessageKey, onSummary: (value: Summary | null) => void) =>
-    readConnectedMessage(accountId, folder, key, unread, onSummary));
+  const loadMessage = useEffectEvent((key: MessageKey, readId: string, onSummary: (value: Summary | null) => void) =>
+    readConnectedMessage(accountId, folder, key, unread, readId, onSummary));
 
   useEffect(() => {
     let active = true;
+    let pending = true;
+    const readId = newMailRequestId();
     const key = { uidValidity, uid };
-    loadMessage(key, (value) => { if (active) setSummary(value); }).then(
+    loadMessage(key, readId, (value) => { if (active) setSummary(value); }).then(
       (message) => {
+        pending = false;
         if (!active) return;
         setReading(message);
         recordOpened(message);
@@ -49,9 +52,15 @@ export function ConnectedMessageBody({ accountId, folder, messageKey: { uidValid
           },
         );
       },
-      (error: unknown) => { if (active) setReading({ error }); },
+      (error: unknown) => {
+        pending = false;
+        if (active) setReading({ error });
+      },
     );
-    return () => { active = false; };
+    return () => {
+      active = false;
+      if (pending) void cancelConnectedRead(readId).catch(() => {});
+    };
   }, [accountId, folder, uidValidity, uid]);
 
   if (!reading) return <p role="status">{labels.connectedInbox.reading}</p>;
